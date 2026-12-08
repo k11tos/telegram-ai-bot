@@ -82,6 +82,39 @@ New notes and edits are authored directly in the Obsidian app. The legacy `/wiki
 
 Refactors are preview-only: `/wiki refactor` requires the literal `--preview` flag and a non-empty instruction. `lint` and refactor preview are read-only worker operations. The bot submits requests and displays results; it does not inspect or mutate the vault, run OpenCode, calculate diffs, or decide which vault files a write command may change.
 
+## Opt-in health alert details
+
+The existing polling bot can read private health alert snapshots for
+[home_service #51 Step 3](https://github.com/k11tos/home_service/issues/51#issuecomment-7499319516).
+The [v1 snapshot contract](https://github.com/k11tos/home_service/blob/main/scripts/health/alert-snapshot-contract.md)
+defines the storage layout, recipient binding and retention. Step 4 adds the
+buttons to the sender.
+
+Before activation, verify through the operator's existing bot identity records
+that the alert sender and this polling bot are the same Telegram bot, with exactly
+one poller. Keep the feature disabled if identity is different or unverified.
+Preserve the existing credentials and avoid logging secret values.
+
+Configure the following in the bot process environment on Linux:
+
+| Variable | Value |
+| --- | --- |
+| `HEALTH_ALERT_CALLBACKS` | `1` opts in. Unset it and restart the bot to roll back |
+| `HEALTH_ALERT_SNAPSHOT_DIR` | Same dedicated absolute directory as the producer, visible read-only to this service |
+| `HEALTH_ALERT_WRITER_UID` | Numeric UID that owns the producer's directory and files, as seen by the bot |
+| `HEALTH_ALERT_CHAT_ID` | Producer's positive private chat ID, equal to the authorized user's ID |
+| `ALLOWED_TELEGRAM_USER_IDS` | Existing comma-separated user allowlist, which must include the recipient. Every entry must be a canonical positive Telegram user ID |
+
+Use the producer-owned directory with mode `2750` and files with mode `0640`.
+Give the bot only read/search access through the dedicated reader group or a
+read-only mount. Avoid symlinks, public paths and ACLs that widen access. The
+consumer opens only the exact record referenced by the button. It returns
+analysis, manual verification text, or the normalized report in separate plain
+messages. Missing, expired and unreadable records get a generic notice. The
+handler allows one detail request at a time with a one-second cooldown and a
+two-second wait for local reads. An outstanding timed-out read holds the read
+slot until it finishes. Restarting the bot needs no callback state migration.
+
 ## Opt-in polling watchdog (systemd)
 
 Related: [home_service issue #22, Step 3](https://github.com/k11tos/home_service/issues/22#issuecomment-7191477867).

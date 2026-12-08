@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "f4d3c2b1a09e8d7c6b5a49382716e0fe",
+  "created_at": "2026-12-08T00:00:00Z",
+  "expires_at": "2026-12-15T00:00:00Z",
+  "recipient_binding": "5824222a91a8580766b18132d10c0178581908826ebad21ee454c2cf477edf3d",
+  "summary": "⚠️ 홈서버 PASS · 경고\n정상 0 | 경고 1 | 장애 0",
+  "analysis": {
+    "schema_version": 1,
+    "advisory": "review_evidence",
+    "uncertainty": "high",
+    "evidence": [
+      "컨테이너가 created 상태입니다."
+    ],
+    "causes": [],
+    "verification_commands": [
+      "df -h /"
+    ],
+    "recommendations": [
+      "실행 이력을 확인하세요."
+    ],
+    "caveats": [
+      "실행 성공 여부는 미확인입니다."
+    ]
+  },
+  "report": "2026-12-08 07:00 KST\nResult: PASS\nSummary: OK=0 WARN=1 FAIL=0\nWARN dual_momentum: created / 실행 이력 미확인"
+}

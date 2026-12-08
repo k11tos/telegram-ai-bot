@@ -46,6 +46,7 @@ from document_summary import (
 from gateway_client import (
     extract_model_names,
 )
+from health_callbacks import register_health_callbacks
 from preset_catalog import (
     PRESET_DESCRIPTION_FIELD,
     PRESET_PROMPT_PREFIX_FIELD,
@@ -2383,6 +2384,7 @@ def main():
     )
 
     register_operational_handlers(app)
+    register_health_callbacks(app, split_telegram_text)
     app.add_handler(CommandHandler("ctx", ctx_command))
     app.add_handler(CommandHandler("model", model_command))
     app.add_handler(CommandHandler("preset", preset_command))
