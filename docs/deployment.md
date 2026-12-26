@@ -10,21 +10,28 @@ the new tip before dispatching again.
 
 - Obtain operator approval for a real cutover, any subsequent manual recovery, and
   a normal Telegram command check. Verify the unit inventory privately. The
-  reviewed unit is `telegram-bot.service`, with the checkout as WorkingDirectory,
-  running `.venv/bin/python` as its main process (directly or via `exec`).
-  Its service user must be the deploy user or root and able to traverse the
-  private release path. Confirm the existing configuration has no alternate
-  version/commit settings that override `APP_VERSION` or `COMMIT_SHA` in the bot.
+  reviewed unit is `telegram-bot.service`, with the checkout as WorkingDirectory.
+  ExecStart must directly run `bot.py` using the checkout's `.venv/bin/python`,
+  `python3`, or `python3.11`. The deployer checks the configured executable and
+  arguments using unprivileged `busctl` and confirms the interpreter resolves to
+  the intended virtualenv before starting the bot. Its service user must be
+  the deploy user or root and able to traverse the private release path.
 - Use a clean, deploy-user-owned Git checkout with noninteractive access to
-  `origin`, Python 3.11, uv on PATH or in `~/.local/bin`, Bash and GNU tar. Keep
-  other Git, package and unit edits paused during deployment/recovery. Do not
-  place live credentials or data in tracked files.
-- The existing `10-deploy-runtime-env.conf` must, if present, consist of
-  `[Service]` and `EnvironmentFile=<absolute checkout>/.deploy-runtime.env`.
-  It must be the final effective EnvironmentFile. Review unexpected content or
-  paths before deploying. The existing service Type, launch command, watchdog
-  and restart policy are kept in place. The script supports the current 180s
-  watchdog and shorter configured intervals, plus disabled mode.
+  `origin`, Python 3.11, uv on PATH or in `~/.local/bin`, Bash, GNU tar, and
+  systemd's `busctl` with JSON support. Keep other Git, package and unit edits
+  paused during deployment/recovery. Keep live credentials and data outside Git.
+- The deployer manages only `90-deploy-runtime-env.conf`, which appends the
+  checkout's `.deploy-runtime.env` after the existing EnvironmentFiles. The
+  legacy `10-deploy-runtime-env.conf` and `70-health-alerts.conf` stay in place.
+  The post-reload file list must equal the prior list plus this one entry during
+  migration, with the metadata file last. An existing managed file must match
+  the expected metadata-only content. The deployer checks effective file order
+  through systemd without opening the health-alert EnvironmentFile. It pins
+  `APP_VERSION`, `COMMIT_SHA`, and the bot's preferred `GIT_COMMIT_SHA` alias,
+  and refuses an effective `UnsetEnvironment` that could remove any of them.
+- The existing service Type, launch command, watchdog and restart policy are
+  kept in place. The script supports the current 180s watchdog and shorter
+  configured intervals, plus disabled mode.
 
 Check Pi resources while the current bot runs:
 
@@ -59,8 +66,8 @@ UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 \
 ### Passwordless sudo
 
 The deploy account needs command-scoped NOPASSWD for `systemctl stop
-telegram-bot.service` and `systemctl start telegram-bot.service`. When the metadata
-drop-in is absent it also needs `systemctl daemon-reload`, and the exact
+telegram-bot.service` and `systemctl start telegram-bot.service`. When
+`90-deploy-runtime-env.conf` is absent it also needs `systemctl daemon-reload`, and the exact
 `mkdir -p --` (if needed), `install -m 0644 --` and rollback `rm --` for
 that one managed drop-in. The install argument is the staged `dropin` under
 `.deploy/releases/<release-id>/`. Have the unit/sudoers owner review file-write
@@ -112,7 +119,7 @@ is recorded in `.deploy/resolved/<sha>.txt` and used as version constraints
 when rebuilding that revision. These are version records; wheel selection is
 platform-specific. A same-revision deployment skips only with matching clean
 source, the exact active release symlink, dependency consistency and recorded
-versions, exact metadata and effective EnvironmentFile, and the previously
+versions, exact metadata and effective EnvironmentFile order, and the previously
 verified active/running instance. With watchdog enabled it also checks freshness
 and advancement relative to the recorded heartbeat baseline.
 
@@ -132,8 +139,10 @@ A forced kill may yield the operating system’s signal exit status. Always chec
 the private journal when outcome is uncertain. Recovery restores the prior
 source ref, exact physical or symlink `.venv` entry, previous package inventory
 and metadata, then starts the prior bot and verifies the recorded policy and
-heartbeat if enabled. A preexisting managed drop-in stays in place. If the
-transaction added it, rollback removes only that file.
+heartbeat if enabled. If the transaction added `90-deploy-runtime-env.conf`,
+rollback removes that file and verifies the original effective EnvironmentFile
+order before starting the prior bot. If the file was already present, it remains
+in place. Use the original reviewed transaction bundle for recovery.
 
 After explicit approval, use the same reviewed bundle for a pending transaction:
 

@@ -25,7 +25,11 @@ import time
 test = Path(os.environ["DEPLOY_TEST"])
 app = test / "app"
 unit = "telegram-bot.service"
-drop = test / "systemd" / (unit + ".d") / "10-deploy-runtime-env.conf"
+drop = test / "systemd" / (unit + ".d") / "90-deploy-runtime-env.conf"
+legacy = drop.with_name("10-deploy-runtime-env.conf")
+alert_drop = drop.with_name("70-health-alerts.conf")
+alert_env = test / "private-health-alerts.env"
+metadata = app / ".deploy-runtime.env"
 args = sys.argv[1:]
 program = Path(sys.argv[0]).name
 config = json.loads((test / "config").read_text())
@@ -125,6 +129,29 @@ if program == "uv":
         (env / "inventory").write_text(package_set)
     sys.exit()
 
+if program == "busctl":
+    assert args[:-1] == [
+        "--system", "--json=short", "get-property", "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1/unit/telegram_2dbot_2eservice", "org.freedesktop.systemd1.Service",
+    ]
+    if args[-1] == "UnsetEnvironment":
+        print(json.dumps({"type": "as", "data": config.get("unset_environment", [])}))
+    else:
+        assert args[-1] == "ExecStart"
+        interpreter = str(app / ".venv/bin/python")
+        argv = [interpreter, "-u", str(app / "bot.py")]
+        if config.get("exec_start") == "system-python":
+            interpreter = "/usr/bin/python3.11"
+            argv[0] = interpreter
+        if config.get("exec_start") == "different-interpreter":
+            interpreter = str(app / ".venv/bin/python3.11")
+            argv[0] = interpreter
+        if config.get("exec_start") == "different-script":
+            argv[-1] = "synthetic-secret-must-not-appear"
+        command = [interpreter, argv, False, 0, 0, 0, 0, 0, 0, 0]
+        print(json.dumps({"type": "a(sasbttttuii)", "data": [command]}))
+    sys.exit()
+
 assert program == "systemctl"
 action = args[0]
 if action == "show":
@@ -140,13 +167,14 @@ if action == "show":
         "WatchdogTimestampMonotonic": state["tick"],
         "Restart": "on-failure", "RestartUSec": "30s", "StartLimitIntervalUSec": "15min",
         "StartLimitBurst": 3, "User": "", "WorkingDirectory": app, "NeedDaemonReload": "no",
-        "EnvironmentFiles": [f'{app / ".env"} (ignore_errors=yes)'],
-        "DropInPaths": f'{drop.parent / "20-hardening.conf"}' + (f' {drop}' if drop.exists() else ""),
+        "EnvironmentFiles": [],
+        "DropInPaths": " ".join(str(path) for path in sorted(drop.parent.glob("*.conf"))),
     }
-    if drop.exists():
-        values["EnvironmentFiles"].append(f'{app / ".deploy-runtime.env"} (ignore_errors=no)')
-        if config.get("later_env"):
-            values["EnvironmentFiles"].append(f'{app / ".other"} (ignore_errors=no)')
+    for entry, env_file in [(legacy, metadata), (alert_drop, alert_env), (drop, metadata)]:
+        if entry.exists():
+            values["EnvironmentFiles"].append(f"{env_file} (ignore_errors=no)")
+    if config.get("later_env"):
+        values["EnvironmentFiles"].append(f'{app / ".other"} (ignore_errors=no)')
     if state["starts"] == 1 and state["pid"]:
         behavior = config.get("behavior")
         if behavior == "unstable":
@@ -174,6 +202,17 @@ if action == "stop":
 elif action == "start":
     state["starts"] += 1
     state.update(pid=100 + state["starts"], shows=0, begin=time.monotonic_ns() // 1000)
+    # Simulate the service manager's access to the private alert environment.
+    # The deploy account and these fixture commands never open that file.
+    identity = {}
+    if legacy.exists():
+        identity.update(line.split("=", 1) for line in metadata.read_text().splitlines())
+    if alert_drop.exists():
+        identity.update(APP_VERSION="alert-value", COMMIT_SHA="alert-value", GIT_COMMIT_SHA="alert-value")
+        state["alerts_enabled"] = True
+    if drop.exists():
+        identity.update(line.split("=", 1) for line in metadata.read_text().splitlines())
+    state["identity"] = identity
 store.write_text(json.dumps(state))
 if action == "start":
     if config.get("interrupt") and state["starts"] == 1:
@@ -222,10 +261,18 @@ class Lab:
         (self.app / "data/file").write_text(SECRET)
         (self.app / ".last_deploy_commit").write_text(self.prior)
 
-        self.drop = path / "systemd/telegram-bot.service.d/10-deploy-runtime-env.conf"
+        self.drop = path / "systemd/telegram-bot.service.d/90-deploy-runtime-env.conf"
         self.drop.parent.mkdir(parents=True)
         self.drop.write_text(f"[Service]\nEnvironmentFile={self.metadata}\n")
-        for name in ("20-hardening.conf", "60-polling-watchdog.conf", "70-health-alerts.conf"):
+        self.legacy_drop = self.drop.with_name("10-deploy-runtime-env.conf")
+        self.legacy_drop.write_bytes(self.drop.read_bytes())
+        self.alert_env = path / "private-health-alerts.env"
+        self.alert_env.write_text(f"HEALTH_ALERT_CALLBACKS=1\nPRIVATE={SECRET}\n")
+        self.alert_env.chmod(0)
+        self.alert_drop = self.drop.with_name("70-health-alerts.conf")
+        self.alert_content = f"[Service]\nEnvironmentFile={self.alert_env}\n"
+        self.alert_drop.write_text(self.alert_content)
+        for name in ("20-hardening.conf", "60-polling-watchdog.conf"):
             (self.drop.parent / name).write_text(name)
         self.config = path / "config"
         (path / "service").write_text(json.dumps({"pid": 100, "starts": 0, "shows": 0, "tick": 0, "begin": 1}))
@@ -235,7 +282,7 @@ class Lab:
         mock = fake_bin / "tool"
         mock.write_text(f"#!{os.sys.executable}\n" + FAKE)
         mock.chmod(0o700)
-        for command in ("uv", "sudo", "systemctl"):
+        for command in ("uv", "sudo", "systemctl", "busctl"):
             (fake_bin / command).symlink_to(mock)
         (fake_bin / "python3.11").symlink_to(os.sys.executable)
         shutil.copyfile(ROOT / "scripts/deploy.sh", path / "deploy.sh")
@@ -276,8 +323,11 @@ class Lab:
         assert (self.app / ".env").read_text() == f"BOT_TOKEN={SECRET}"
         assert (self.app / "data/file").read_text() == SECRET
         assert (self.app / ".last_deploy_commit").read_text() == self.prior
-        for name in ("20-hardening.conf", "60-polling-watchdog.conf", "70-health-alerts.conf"):
+        for name in ("20-hardening.conf", "60-polling-watchdog.conf"):
             assert (self.drop.parent / name).read_text() == name
+        assert self.alert_drop.read_text() == self.alert_content
+        assert self.alert_env.stat().st_mode & 0o777 == 0
+        assert self.legacy_drop.read_text() == f"[Service]\nEnvironmentFile={self.metadata}\n"
 
 
 @pytest.fixture
@@ -292,7 +342,8 @@ def test_clean_deploy_and_verified_no_restart(lab, policy):
     assert "received watchdog heartbeat" in result.stdout
     assert lab.events == ["install", "stop", "start"]
     assert lab.git(lab.app, "rev-parse", "HEAD") == lab.target
-    assert lab.metadata.read_text() == f"APP_VERSION=main-{lab.target[:12]}\nCOMMIT_SHA={lab.target}\n"
+    assert lab.metadata.read_text() == (f"APP_VERSION=main-{lab.target[:12]}\nCOMMIT_SHA={lab.target}\n"
+                                        f"GIT_COMMIT_SHA={lab.target}\n")
     release = lab.old_runtime.resolve().parent
     assert (release / "verified.json").exists()
     assert (release / "previous-venv/bin/python").exists()
@@ -460,3 +511,66 @@ def test_remote_branch_moves_during_staging(lab):
     assert "Branch tip differs" in result.stdout
     assert lab.events == ["install"]
     assert lab.git(lab.app, "rev-parse", "HEAD") == lab.prior
+
+
+def test_migrates_behind_unreadable_health_alert_environment_and_skips_next_run(lab):
+    lab.drop.unlink()
+    result = lab.run(unset_environment=["UNRELATED=value"])
+    assert result.returncode == 0, result.stdout
+    assert lab.events == ["install", "stop", "daemon-reload", "start"]
+    service = json.loads((lab.root / "service").read_text())
+    assert service["alerts_enabled"]
+    assert service["identity"] == {
+        "APP_VERSION": f"main-{lab.target[:12]}",
+        "COMMIT_SHA": lab.target,
+        "GIT_COMMIT_SHA": lab.target,
+    }
+    release = lab.old_runtime.resolve().parent
+    evidence = json.loads((release / "verified.json").read_text())
+    assert evidence["environment_files"] == [
+        f"{lab.metadata} (ignore_errors=no)",
+        f"{lab.alert_env} (ignore_errors=no)",
+        f"{lab.metadata} (ignore_errors=no)",
+    ]
+    skipped = lab.run()
+    assert skipped.returncode == 0, skipped.stdout
+    assert "No restart" in skipped.stdout
+    assert lab.events == ["install", "stop", "daemon-reload", "start"]
+    lab.assert_data()
+
+
+def test_migration_rolls_back_if_another_environment_file_still_wins(lab):
+    lab.drop.unlink()
+    result = lab.run(later_env=True)
+    assert result.returncode == 1, result.stdout
+    assert "final effective EnvironmentFile" in result.stdout
+    assert lab.events == ["install", "stop", "daemon-reload", "stop", "daemon-reload", "start"]
+    assert not lab.drop.exists()
+    assert lab.metadata.read_bytes() == lab.original_metadata
+    assert lab.git(lab.app, "rev-parse", "HEAD") == lab.prior
+    lab.assert_data()
+
+
+@pytest.mark.parametrize("launcher", ["system-python", "different-script"])
+def test_rejects_exec_start_that_does_not_launch_reviewed_bot(lab, launcher):
+    result = lab.run(exec_start=launcher)
+    assert result.returncode == 1, result.stdout
+    assert "ExecStart must launch" in result.stdout
+    assert lab.events == []
+    assert not lab.pending.exists()
+
+
+@pytest.mark.parametrize("entry", ["APP_VERSION", "COMMIT_SHA", f"GIT_COMMIT_SHA={SECRET}"])
+def test_rejects_systemd_removal_of_version_metadata(lab, entry):
+    result = lab.run(unset_environment=[entry])
+    assert result.returncode == 1, result.stdout
+    assert "UnsetEnvironment conflicts" in result.stdout
+    assert lab.events == []
+
+
+def test_rejects_configured_interpreter_that_points_outside_the_intended_runtime(lab):
+    (lab.old_runtime / "bin/python3.11").symlink_to("/usr/bin/false")
+    result = lab.run(exec_start="different-interpreter")
+    assert result.returncode == 1, result.stdout
+    assert "Configured interpreter does not match" in result.stdout
+    assert lab.events == []

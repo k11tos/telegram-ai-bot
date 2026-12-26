@@ -21,7 +21,10 @@ import time
 
 UNIT = "telegram-bot.service"
 SYSTEMD = Path("/etc/systemd/system")
-DROPIN = "10-deploy-runtime-env.conf"
+DROPIN = "90-deploy-runtime-env.conf"
+METADATA_KEYS = ("APP_VERSION", "COMMIT_SHA", "GIT_COMMIT_SHA")
+SYSTEMD_BUS = "org.freedesktop.systemd1"
+UNIT_OBJECT = "/org/freedesktop/systemd1/unit/telegram_2dbot_2eservice"
 RUNTIME_ENV = ".deploy-runtime.env"
 SHA = r"[0-9a-f]{40}"
 RELEASE_ID = SHA + r"\.[a-z0-9_]{8}"
@@ -302,6 +305,41 @@ class Deployment:
                 require(not path.is_symlink() and (not path.exists() or path.is_dir()),
                         "Checkout would cross an unsafe local path")
 
+    def service_property(self, name, signature):
+        # Query only the required properties. Never print raw ExecStart or
+        # UnsetEnvironment data, which can include configured arguments/values.
+        output = run(("busctl", "--system", "--json=short", "get-property", SYSTEMD_BUS,
+                      UNIT_OBJECT, f"{SYSTEMD_BUS}.Service", name),
+                     f"Could not inspect systemd {name}", capture=True, timeout=5)
+        value = json.loads(output)
+        require(isinstance(value, dict) and value.get("type") == signature
+                and isinstance(value.get("data"), list), f"Malformed systemd {name}")
+        return value["data"]
+
+    def launch(self):
+        commands = self.service_property("ExecStart", "a(sasbttttuii)")
+        require(len(commands) == 1 and isinstance(commands[0], list) and len(commands[0]) == 10,
+                "ExecStart must contain one reviewed bot launch")
+        executable, argv, ignore_failure = commands[0][:3]
+        python_paths = {str(self.venv / "bin" / name) for name in ("python", "python3", "python3.11")}
+        require(isinstance(executable, str) and executable in python_paths and ignore_failure is False
+                and isinstance(argv, list) and len(argv) >= 2 and argv[0] == executable
+                and argv[-1] in ("bot.py", str(self.app / "bot.py"))
+                and all(flag in ("-u", "-B", "-uB", "-Bu") for flag in argv[1:-1]),
+                "ExecStart must launch the checkout's bot.py directly with its .venv Python")
+        return argv
+
+    def check_interpreter(self, state, venv=None):
+        bin_dir = (self.venv if venv is None else venv) / "bin"
+        executable = bin_dir / Path(state["Launch"][0]).name
+        require(os.access(executable, os.X_OK) and os.path.samefile(executable, bin_dir / "python"),
+                "Configured interpreter does not match the intended virtualenv")
+
+    def check_metadata_removals(self):
+        removals = self.service_property("UnsetEnvironment", "as")
+        require(all(isinstance(entry, str) and entry.partition("=")[0] not in METADATA_KEYS
+                    for entry in removals), "Systemd UnsetEnvironment conflicts with deployment metadata")
+
     def show(self, *, allow_reload=False):
         output = run(("systemctl", "show", "--no-pager", f"--property={','.join(PROPERTIES)}", UNIT),
                      "Could not inspect systemd state", capture=True, timeout=5,
@@ -332,10 +370,11 @@ class Deployment:
         watchdog = seconds(values["WatchdogUSec"])
         require(0 <= watchdog <= 180 and (watchdog == 0 or values["NotifyAccess"] == "main"),
                 "Unsupported effective watchdog policy")
+        values["Launch"] = self.launch()
         return values
 
     def policy(self, state):
-        return [state[key] for key in POLICY] + [
+        return [state[key] for key in POLICY] + [state["Launch"]] + [
             path for path in state["DropInPaths"].split() if path != str(self.dropin)
         ]
 
@@ -347,30 +386,30 @@ class Deployment:
                 and re.fullmatch(r"[a-f0-9]{32}", state["InvocationID"]),
                 "Bot did not stay active/running")
 
-    def effective_metadata(self, state):
+    def effective_metadata(self, state, expected_files):
         files = state["EnvironmentFiles"]
-        ending = f"{self.metadata} (ignore_errors=no)"
-        require(files and files[-1] == ending,
+        require(str(self.dropin) in state["DropInPaths"].split() and files
+                and files[-1] == f"{self.metadata} (ignore_errors=no)",
                 "Managed metadata is not the final effective EnvironmentFile")
+        require(files == expected_files, "Effective EnvironmentFile order changed")
+        self.check_metadata_removals()
 
-    def observe(self, baseline, first, *, new_start, verify_metadata=False):
+    def observe(self, baseline, first, expected_files):
         watchdog = seconds(first["WatchdogUSec"])
         expected = [first[key] for key in INSTANCE]
-        require(not new_start or first["NRestarts"] == "0", "Unexpected automatic restart")
+        require(first["NRestarts"] == "0", "Unexpected automatic restart")
         started = time.monotonic()
         deadline = started + max(self.startup, math.ceil(watchdog) + 2 if watchdog else 0)
         while True:
             self.active(first)
             require(self.policy(first) == baseline, "Effective service policy changed")
-            if verify_metadata:
-                self.effective_metadata(first)
+            require(first["EnvironmentFiles"] == expected_files, "Effective EnvironmentFile order changed")
             time.sleep(min(1, max(0, deadline - time.monotonic())))
             current = self.show()
             self.active(current)
             require([current[key] for key in INSTANCE] == expected
                     and self.policy(current) == baseline, "Service instance or policy changed")
-            if verify_metadata:
-                self.effective_metadata(current)
+            require(current["EnvironmentFiles"] == expected_files, "Effective EnvironmentFile order changed")
             now = time.monotonic()
             advanced = (int(current["WatchdogTimestampMonotonic"]) >
                         max(int(first["WatchdogTimestampMonotonic"]),
@@ -524,7 +563,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                     "Verified dependency evidence differs")
             state = self.show()
             self.active(state)
-            self.effective_metadata(state)
+            self.effective_metadata(state, evidence["environment_files"])
+            self.check_interpreter(state)
             require(evidence["target"] == target and evidence["venv"] == snapshot(venv)
                     and evidence["policy"] == self.policy(state)
                     and evidence["instance"] == [state[key] for key in INSTANCE],
@@ -548,6 +588,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
             "head": current, "branch": branch, "target": target,
             "venv": snapshot(self.venv), "packages": self.inventory(self.venv).decode(),
             "metadata_mode": None, "add_dropin": not present(self.dropin),
+            "managed_dropin": DROPIN,
             "policy": self.policy(baseline), "environment_files": baseline["EnvironmentFiles"],
         }
         if self.metadata.exists():
@@ -558,6 +599,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         return previous
 
     def validate_prior(self, release, previous):
+        require(previous.get("managed_dropin") == DROPIN, "Use the original deployment bundle for recovery")
         self.clean()
         require(self.head() in {previous["target"], previous["head"]}
                 and self.git("rev-parse", f"refs/deploy-backups/{release.name}").decode().strip()
@@ -625,8 +667,9 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 and snapshot(self.venv) == previous["venv"]
                 and self.inventory(self.venv).decode() == previous["packages"],
                 "Restored source or virtualenv differs")
+        self.check_interpreter(restored)
         self.root("systemctl", "start", UNIT)
-        self.observe(previous["policy"], self.show(), new_start=True)
+        self.observe(previous["policy"], self.show(), previous["environment_files"])
         self.clear_pending()
         log("Prior source, environment, metadata and service restored"
             + (" with received watchdog heartbeat" if seconds(restored["WatchdogUSec"])
@@ -653,11 +696,19 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         self.check_dropin()
         safe_file(self.metadata)
         baseline = self.show()
+        self.check_interpreter(baseline)
+        expected_files = baseline["EnvironmentFiles"].copy()
         if self.dropin.exists():
-            self.effective_metadata(baseline)
+            self.effective_metadata(baseline, expected_files)
+        else:
+            self.check_metadata_removals()
+            expected_files.append(f"{self.metadata} (ignore_errors=no)")
         if seconds(baseline["WatchdogUSec"]):
             require(Path("polling_watchdog.py") in after, "Target lacks the polling watchdog")
-        runtime = f"APP_VERSION={branch}-{target[:12]}\nCOMMIT_SHA={target}\n".encode()
+        # The current bot checks GIT_COMMIT_SHA before COMMIT_SHA. Pin both so
+        # neither an earlier EnvironmentFile nor dotenv can override the identity.
+        runtime = (f"APP_VERSION={branch}-{target[:12]}\nCOMMIT_SHA={target}\n"
+                   f"GIT_COMMIT_SHA={target}\n").encode()
         for path in (self.state, self.state / "releases", self.state / "resolved", self.state / "cache"):
             private_directory(path, create=True)
         require(self.state.stat().st_dev == self.app.stat().st_dev,
@@ -681,7 +732,14 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         self.check_paths(before, after)
         self.safe_venv()
         self.check_dropin()
-        require(self.policy(self.show()) == self.policy(baseline), "Service policy changed during staging")
+        current_state = self.show()
+        require(self.policy(current_state) == self.policy(baseline)
+                and current_state["EnvironmentFiles"] == baseline["EnvironmentFiles"]
+                and current_state["DropInPaths"] == baseline["DropInPaths"],
+                "Service policy changed during staging")
+        self.check_interpreter(current_state)
+        self.check_interpreter(current_state, release / "venv")
+        self.check_metadata_removals()
         previous = self.backup(release, current, baseline, target)
         create_dir = not self.dropdir.exists()
         self.preflight(release, previous["add_dropin"], create_dir=create_dir)
@@ -705,24 +763,26 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 self.root("install", "-m", "0644", "--", str(release / "dropin"), str(self.dropin))
                 self.root("systemctl", "daemon-reload")
             state = self.show()
-            self.effective_metadata(state)
+            self.effective_metadata(state, expected_files)
             require(self.policy(state) == previous["policy"], "Effective service policy changed")
             self.identity(target, after, release, runtime, installed)
+            self.check_interpreter(state)
             self.root("systemctl", "start", UNIT)
             first = self.show()
             require(first["InvocationID"] != baseline["InvocationID"], "New invocation was not observed")
-            instance = self.observe(previous["policy"], first, new_start=True, verify_metadata=True)
+            instance = self.observe(previous["policy"], first, expected_files)
             self.identity(target, after, release, runtime, installed)
             state = self.show()
             self.active(state)
-            self.effective_metadata(state)
+            self.effective_metadata(state, expected_files)
+            self.check_interpreter(state)
             require([state[key] for key in INSTANCE] == instance
                     and self.policy(state) == previous["policy"], "Verified service changed")
             if not resolved.exists():
                 write(resolved, installed)
             write(release / "verified.json", json.dumps({
                 "target": target, "policy": previous["policy"], "instance": instance,
-                "venv": snapshot(release / "venv"),
+                "venv": snapshot(release / "venv"), "environment_files": expected_files,
                 "initial_heartbeat": int(first["WatchdogTimestampMonotonic"]),
             }).encode())
             self.clear_pending()
@@ -798,7 +858,7 @@ def main(args):
         startup = os.environ.get("STARTUP_WAIT_SECONDS") or "3"
         require(re.fullmatch(r"[0-9]{1,2}", startup) and int(startup) <= 15,
                 "Startup wait must be between 0 and 15 seconds")
-        for command in ("git", "tar", "uv", "sudo", "systemctl", "python3.11"):
+        for command in ("git", "tar", "uv", "sudo", "systemctl", "busctl", "python3.11"):
             require(shutil.which(command), f"Required command unavailable: {command}")
         deployment = Deployment(path, float(startup))
         with checkout_lock(path):
