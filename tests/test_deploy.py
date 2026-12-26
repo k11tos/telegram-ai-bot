@@ -42,22 +42,24 @@ def fail():
 
 if program == "sudo":
     assert args[:2] == ["-n", "-k"]
+    policy = config.get("sudo", "")
+    entry = "Sudoers entry:" + (" /etc/sudoers" if policy.endswith("-named") else "")
     if args[2:] == ["-ll"]:
         print("Matching Defaults entries for fixture on mock:")
         print("    env_reset, verifypw=all\n")
         if config.get("sudo") == "scoped-default":
             print("Runas and Command-specific defaults for fixture:")
         print("User fixture may run the following commands on mock:")
-        print("\nSudoers entry:\n    RunAsUsers: ALL\n    Commands:\n\tALL")
-        print("\nSudoers entry:\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:")
+        print(f"\n{entry}\n    RunAsUsers: ALL\n    Commands:\n\tALL")
+        print(f"\n{entry}\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:")
         if config.get("sudo") == "ambiguous":
             print("\t/usr/bin/systemctl ^start .*")
         else:
             print("\tALL")
             if config.get("sudo") == "rollback-passwd":
-                print("\nSudoers entry:\n    RunAsUsers: root\n    Commands:\n\t/usr/bin/rm *")
+                print(f"\n{entry}\n    RunAsUsers: root\n    Commands:\n\t/usr/bin/rm *")
             if config.get("sudo") == "cached-passwd":
-                print("\nSudoers entry:\n    RunAsUsers: root\n    Commands:\n\t/usr/bin/systemctl start *")
+                print(f"\n{entry}\n    RunAsUsers: root\n    Commands:\n\t/usr/bin/systemctl start *")
         sys.exit()
     listing = args[2] == "-ll"
     command = args[6:] if listing else args[5:]
@@ -66,10 +68,13 @@ if program == "sudo":
         if config.get("sudo") == "denied" and command[1] == "start":
             fail()
         exact = " ".join(command)
-        if config.get("sudo") != "modern":
+        if not policy.startswith("modern"):
             print("/usr/bin/" + exact)
         else:
-            print("Sudoers entry:\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:")
+            print(f"{entry}\n    RunAsUsers: root")
+            if policy != "modern-passwd-named":
+                print("    Options: !authenticate")
+            print("    Commands:")
             print("\t/usr/bin/" + exact)
             print("    Matched: /usr/bin/" + exact)
         sys.exit()
@@ -280,8 +285,9 @@ def lab(tmp_path):
     return Lab(tmp_path)
 
 
-def test_clean_deploy_and_verified_no_restart(lab):
-    result = lab.run(watchdog="3min", sudo="modern")
+@pytest.mark.parametrize("policy", ["modern", "modern-named", "legacy-named"])
+def test_clean_deploy_and_verified_no_restart(lab, policy):
+    result = lab.run(watchdog="3min", sudo=policy)
     assert result.returncode == 0, result.stdout
     assert "received watchdog heartbeat" in result.stdout
     assert lab.events == ["install", "stop", "start"]
@@ -357,7 +363,7 @@ def test_staging_failure_keeps_live_service(lab, failure):
     lab.assert_data()
 
 
-@pytest.mark.parametrize("policy", ["denied", "cached-passwd", "rollback-passwd", "ambiguous", "scoped-default"])
+@pytest.mark.parametrize("policy", ["denied", "cached-passwd", "rollback-passwd", "ambiguous", "scoped-default", "modern-passwd-named"])
 def test_command_scoped_passwordless_preflight(lab, policy):
     original = lab.drop.read_bytes()
     lab.drop.unlink()

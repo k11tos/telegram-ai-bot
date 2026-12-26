@@ -71,8 +71,10 @@ LC_ALL=C sudo -n -k -ll -u root -- systemctl stop telegram-bot.service
 LC_ALL=C sudo -n -k -ll
 ```
 
-Bookworm may print only the resolved command for the first query. The deployer
-also checks effective ordered sudoers rules for passwordless authorization.
+On sudo versions that include a matched rule in the first query, the rule must
+show passwordless authorization. The header may include the policy filename.
+Bookworm may print only the resolved command, in which case the deployer checks
+the ordered sudoers rules from the second query.
 It refuses ambiguous policies, including overlapping unsupported expressions.
 All root calls use `sudo -n -k -u root --`. A cached credential or a successful
 global sudo validation is insufficient. Inspect policy locally.

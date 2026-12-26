@@ -27,6 +27,7 @@ SHA = r"[0-9a-f]{40}"
 RELEASE_ID = SHA + r"\.[a-z0-9_]{8}"
 SAFE_PATH = r"/[a-zA-Z0-9_./+-]+"
 SUDO = ("sudo", "-n", "-k")
+SUDO_ENTRY = r"Sudoers entry:(?: /[^\r\n]+)?"
 POLICY = ("Type", "NotifyAccess", "WatchdogUSec", "Restart", "RestartUSec",
           "StartLimitIntervalUSec", "StartLimitBurst", "User", "WorkingDirectory")
 INSTANCE = ("InvocationID", "MainPID", "NRestarts", "ExecMainStartTimestampMonotonic")
@@ -153,7 +154,7 @@ def legacy_passwordless(executable, arguments):
     if re.search(r"Runas and Command-specific defaults|(?:run)?chroot|(?:run)?cwd",
                  policy[:header.start()]):
         return False
-    blocks = policy[header.end():].split("\nSudoers entry:\n")
+    blocks = re.split(rf"\n{SUDO_ENTRY}\n", policy[header.end():])
     if blocks[0] or len(blocks) < 2:
         return False
     for block in reversed(blocks[1:]):
@@ -175,11 +176,12 @@ def prove_sudo(command):
     try:
         output = sudo_listing("-u", "root", "--", *command)
         fields = None
-        if output.startswith("Sudoers entry:\n"):
-            block, separator, output = output.partition("\n    Matched: ")
+        entry = re.match(rf"{SUDO_ENTRY}\n", output)
+        if entry:
+            block, separator, output = output[entry.end():].partition("\n    Matched: ")
             if not separator:
                 raise ValueError
-            fields, _ = sudo_rule(block.removeprefix("Sudoers entry:\n"))
+            fields, _ = sudo_rule(block)
             if fields.keys() - {"RunAsUsers", "RunAsGroups", "Options"}:
                 raise ValueError
         executable, _, arguments = output.partition(" ")
