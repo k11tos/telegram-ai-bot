@@ -9,7 +9,7 @@ on:
         default: ""
         type: string
       service_name:
-        description: "systemd service name"
+        description: "Reviewed unit (telegram-bot or telegram-bot.service)"
         required: false
         default: "telegram-bot"
         type: string
@@ -19,7 +19,7 @@ on:
         default: "main"
         type: string
       startup_wait_seconds:
-        description: "Seconds to wait after restart"
+        description: "Minimum seconds to observe after start (0–15)"
         required: false
         default: "3"
         type: string
@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
 
       - name: Validate required secrets and resolve deploy inputs
         id: validate
@@ -67,12 +69,35 @@ jobs:
             exit 1
           fi
 
+          branch="${INPUT_BRANCH:-main}"
+          unit="${INPUT_SERVICE_NAME:-telegram-bot}"
+          startup="${INPUT_STARTUP_WAIT_SECONDS:-3}"
+          if [[ ! "$resolved_app_dir" =~ ^(~)?/[a-zA-Z0-9_./+-]+$ ||
+                ! "$branch" =~ ^[a-zA-Z0-9][a-zA-Z0-9_./+-]*$ ||
+                ! "$unit" =~ ^telegram-bot(\.service)?$ ||
+                ! "$startup" =~ ^[0-9]{1,2}$ ]] || (( 10#$startup > 15 )); then
+            echo "Error: invalid deployment inputs." >&2
+            exit 1
+          fi
+          git check-ref-format "refs/heads/$branch"
+
           {
             echo "app_dir=$resolved_app_dir"
-            echo "service_name=${INPUT_SERVICE_NAME:-telegram-bot}"
-            echo "branch=${INPUT_BRANCH:-main}"
-            echo "startup_wait_seconds=${INPUT_STARTUP_WAIT_SECONDS:-3}"
+            echo "service_name=$unit"
+            echo "branch=$branch"
+            echo "startup_wait_seconds=$startup"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the exact deployment target
+        id: target
+        env:
+          BRANCH: ${{ steps.validate.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --refmap= origin "refs/heads/$BRANCH"
+          target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          printf 'sha=%s\n' "$target" >> "$GITHUB_OUTPUT"
+          printf 'Deployment script commit %s, application target %s\n' "$(git rev-parse HEAD)" "$target"
 
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
@@ -80,12 +105,6 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
-
-      - name: Tailscale diagnostics
-        run: |
-          set -euo pipefail
-          tailscale status
-          tailscale ip -4
 
       - name: Load SSH key
         uses: webfactory/ssh-agent@v0.10.0
@@ -103,80 +122,28 @@ jobs:
           ssh-keyscan -H "$PI_HOST" >> ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Copy deploy script to Raspberry Pi
+      - name: Execute reviewed deployment bundle over SSH
         env:
           PI_HOST: ${{ secrets.PI_HOST }}
           PI_USER: ${{ secrets.PI_USER }}
-        run: |
-          set -euo pipefail
-          scp -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 scripts/deploy.sh "$PI_USER@$PI_HOST:/tmp/telegram-ai-bot-deploy.sh"
-
-      - name: Resolve deploy runtime metadata
-        id: metadata
-        env:
-          BRANCH: ${{ steps.validate.outputs.branch }}
-        run: |
-          set -euo pipefail
-
-          git fetch --prune origin "$BRANCH"
-          full_sha="$(git rev-parse "origin/$BRANCH")"
-          short_sha="$(git rev-parse --short=12 "$full_sha")"
-          app_version="${BRANCH}-${short_sha}"
-
-          {
-            echo "full_sha=$full_sha"
-            echo "short_sha=$short_sha"
-            echo "app_version=$app_version"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Execute deploy script via SSH
-        env:
-          PI_HOST: ${{ secrets.PI_HOST }}
-          PI_USER: ${{ secrets.PI_USER }}
-          TARGET_DIR: ${{ steps.validate.outputs.app_dir }}
+          APP_DIR: ${{ steps.validate.outputs.app_dir }}
           SERVICE_NAME: ${{ steps.validate.outputs.service_name }}
           BRANCH: ${{ steps.validate.outputs.branch }}
           STARTUP_WAIT_SECONDS: ${{ steps.validate.outputs.startup_wait_seconds }}
-          APP_VERSION: ${{ steps.metadata.outputs.app_version }}
-          COMMIT_SHA: ${{ steps.metadata.outputs.full_sha }}
+          COMMIT_SHA: ${{ steps.target.outputs.sha }}
+          SCRIPT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          printf -v TARGET_DIR_Q '%q' "$TARGET_DIR"
-          printf -v SERVICE_NAME_Q '%q' "$SERVICE_NAME"
-          printf -v BRANCH_Q '%q' "$BRANCH"
-          printf -v STARTUP_WAIT_SECONDS_Q '%q' "$STARTUP_WAIT_SECONDS"
-          printf -v APP_VERSION_Q '%q' "$APP_VERSION"
-          printf -v COMMIT_SHA_Q '%q' "$COMMIT_SHA"
-
-          timeout 10m ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$PI_USER@$PI_HOST"             TARGET_DIR=$TARGET_DIR_Q SERVICE_NAME=$SERVICE_NAME_Q BRANCH=$BRANCH_Q STARTUP_WAIT_SECONDS=$STARTUP_WAIT_SECONDS_Q APP_VERSION=$APP_VERSION_Q COMMIT_SHA=$COMMIT_SHA_Q 'bash -s' <<'REMOTE_EOF'
-          set -euo pipefail
-
-          RAW_TARGET_DIR="$TARGET_DIR"
-          NORMALIZED_TARGET_DIR="$TARGET_DIR"
-          if [[ "$NORMALIZED_TARGET_DIR" == "~" ]]; then
-            NORMALIZED_TARGET_DIR="$HOME"
-          elif [[ "$NORMALIZED_TARGET_DIR" == ~/* ]]; then
-            NORMALIZED_TARGET_DIR="$HOME/${NORMALIZED_TARGET_DIR#~/}"
-          fi
-
-          RAW_TARGET_DIR_ESC="$(printf '%s' "$RAW_TARGET_DIR" | sed -e 's/[\/&]/\\&/g')"
-          NORMALIZED_TARGET_DIR_ESC="$(printf '%s' "$NORMALIZED_TARGET_DIR" | sed -e 's/[\/&]/\\&/g')"
-
-          {
-            test -d "$NORMALIZED_TARGET_DIR" || { echo "Deployment target directory is missing"; exit 1; }
-            cd "$NORMALIZED_TARGET_DIR"
-            test -d .git || { echo "Deployment target is not a git repository"; exit 1; }
-            echo "Git deployment target verified"
-
-            chmod +x /tmp/telegram-ai-bot-deploy.sh
-            APP_DIR="$NORMALIZED_TARGET_DIR"               SERVICE_NAME="$SERVICE_NAME"               BRANCH="$BRANCH"               STARTUP_WAIT_SECONDS="$STARTUP_WAIT_SECONDS"               APP_VERSION="$APP_VERSION"               COMMIT_SHA="$COMMIT_SHA"               bash /tmp/telegram-ai-bot-deploy.sh
-
-            if command -v docker >/dev/null 2>&1; then
-              docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
-            else
-              echo "Docker is not installed; skipping container status"
-            fi
-          } 2>&1 | sed -e "s/${RAW_TARGET_DIR_ESC}/[TARGET_DIR]/g" -e "s/${NORMALIZED_TARGET_DIR_ESC}/[TARGET_DIR]/g"
-
-          exit ${PIPESTATUS[0]}
-          REMOTE_EOF
+          test "$(git rev-parse HEAD)" = "$SCRIPT_SHA"
+          printf -v remote '%q ' bash -c '
+            set -euo pipefail
+            umask 077
+            work=$(mktemp -d)
+            trap '\''rm -rf -- "$work"'\'' EXIT
+            tar -xf - -C "$work"
+            export APP_DIR="$1" SERVICE_NAME="$2" BRANCH="$3" STARTUP_WAIT_SECONDS="$4" COMMIT_SHA="$5"
+            bash "$work/scripts/deploy.sh"
+          ' bash "$APP_DIR" "$SERVICE_NAME" "$BRANCH" "$STARTUP_WAIT_SECONDS" "$COMMIT_SHA"
+          git archive "$SCRIPT_SHA" scripts/deploy.sh scripts/deploy_transaction.py |
+            timeout 10m ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+              "$PI_USER@$PI_HOST" "$remote"

@@ -9,8 +9,8 @@ There is no new production daemon, timer, cron job or restart state file.
 
 The operator must confirm deployment of Step 3 or a reviewed descendant with
 **WatchdogUSec=0** before activation. Permission to prepare this PR is not evidence
-that deployment occurred. A successful deploy smoke check proves only is-active,
-not polling, notifier delivery or the running code's identity. No Pi access,
+that deployment occurred. The [deployment runbook](deployment.md) describes the verified release and
+received heartbeat checks. Operator Telegram command acceptance remains separate. No Pi access,
 production settings, live Telegram calls or production fault injection were used
 in preparing this change. Step 5 remains responsible for integration acceptance
 and operator-confirmed live results; keep the tracking issue open.
