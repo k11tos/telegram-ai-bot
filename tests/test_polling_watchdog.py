@@ -284,6 +284,7 @@ def test_main_opt_in_builder_keeps_hooks_and_run_polling(monkeypatch, tmp_path):
 
 def test_deploy_failure_never_reads_raw_journal():
     from pathlib import Path
-    script = Path('scripts/deploy.sh').read_text()
-    assert 'journalctl' not in script
-    assert 'raw journal output omitted' in script
+    wrapper = Path("scripts/deploy.sh").read_text()
+    transaction = Path("scripts/deploy_transaction.py").read_text()
+    assert "journalctl" not in wrapper + transaction
+    assert "raw journal output omitted" in transaction

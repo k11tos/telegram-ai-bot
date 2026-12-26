@@ -115,6 +115,10 @@ handler allows one detail request at a time with a one-second cooldown and a
 two-second wait for local reads. An outstanding timed-out read holds the read
 slot until it finishes. Restarting the bot needs no callback state migration.
 
+## Raspberry Pi deployment
+
+See the [deployment runbook](docs/deployment.md) for manual dispatch, verification and recovery.
+
 ## Opt-in polling watchdog (systemd)
 
 Related: [home_service issue #22, Step 3](https://github.com/k11tos/home_service/issues/22#issuecomment-7191477867).

@@ -28,6 +28,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
+      - name: Deployment script syntax
+        run: bash -n scripts/deploy.sh
+
       - name: Python syntax validation
         run: |
           set -euo pipefail

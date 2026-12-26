@@ -1,4 +1,7 @@
 .env
+.venv
+.deploy/
+.deploy-runtime.env
 __pycache__
 
 # Codex CLI local artifact
