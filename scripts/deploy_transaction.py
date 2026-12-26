@@ -495,7 +495,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
     def identity(self, target, tree, release, runtime, installed):
         self.clean()
         require(self.head() == target and self.venv.is_symlink()
-                and os.readlink(self.venv) == str(release / "venv"),
+                and os.readlink(self.venv) == str(release / "venv")
+                and self.venv.resolve() == release / "venv",
                 "Source or active virtualenv differs from the candidate")
         self.verify_source(self.app, tree)
         self.check_dropin()
@@ -522,7 +523,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
             state = self.show()
             self.active(state)
             self.effective_metadata(state)
-            require(evidence["target"] == target and evidence["policy"] == self.policy(state)
+            require(evidence["target"] == target and evidence["venv"] == snapshot(venv)
+                    and evidence["policy"] == self.policy(state)
                     and evidence["instance"] == [state[key] for key in INSTANCE],
                     "Running service differs from verified instance")
             watchdog = seconds(state["WatchdogUSec"])
@@ -718,6 +720,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 write(resolved, installed)
             write(release / "verified.json", json.dumps({
                 "target": target, "policy": previous["policy"], "instance": instance,
+                "venv": snapshot(release / "venv"),
                 "initial_heartbeat": int(first["WatchdogTimestampMonotonic"]),
             }).encode())
             self.clear_pending()
@@ -761,7 +764,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
 
 
 def report(error):
-    log(str(error) if isinstance(error, DeployError) else "Deployment filesystem or state error")
+    message = str(error) if isinstance(error, DeployError) else "Deployment filesystem or state error"
+    log(f"{message} (raw journal output omitted)")
 
 
 @contextlib.contextmanager
