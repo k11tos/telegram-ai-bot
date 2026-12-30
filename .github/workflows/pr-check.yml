@@ -4,75 +4,114 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  pr-check:
+  amd64:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14.11']
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Python
+      - name: Set up host Python
+        id: host
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
 
-      - name: Install dependencies
+      - name: Set up application Python
+        id: app
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+
+      - name: Install binary dependencies and run tests
+        shell: bash
+        env:
+          HOST_PYTHON: ${{ steps.host.outputs.python-path }}
+          APP_PYTHON: ${{ steps.app.outputs.python-path }}
+          TEST_VERSION: ${{ matrix.python }}
+        run: bash scripts/check_runtime_ci.sh
+
+  arm64-bookworm:
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    timeout-minutes: 25
+    steps:
+      - name: Set up native Bookworm tools
+        shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          test "$(uname -m)" = aarch64
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git python3.11 python3.11-venv
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Deployment script syntax
-        run: bash -n scripts/deploy.sh
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Python syntax validation
+      - name: Verify and provision the approved interpreter
+        shell: bash
         run: |
           set -euo pipefail
-          python -m py_compile bot.py
+          build=20261215
+          version=$(cat .python-version)
+          test "$version" = 3.14.11
+          asset="cpython-${version}+${build}-aarch64-unknown-linux-gnu-install_only.tar.gz"
+          archive="$RUNNER_TEMP/$asset"
+          prefix="$RUNNER_TEMP/telegram-runtime"
+          curl --fail --silent --show-error --location --retry 2 --max-time 180 \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/$build/$asset" \
+            -o "$archive"
+          echo "5426f31ae33f3ace9fed4fea4a381ba8d2592792778933de9e44ca20e2a1805c  $archive" | sha256sum --check
+          mkdir -m 700 "$prefix"
+          tar -xf "$archive" --strip-components=1 -C "$prefix"
+          chmod -R a-w "$prefix"
+          export APP_PYTHON="$prefix/bin/python3.14"
+          echo "APP_PYTHON=$APP_PYTHON" >> "$GITHUB_ENV"
+          echo "HOST_PYTHON=/usr/bin/python3.11" >> "$GITHUB_ENV"
 
-      - name: App import validation
+      - name: Verify production staging and resource use on the Pi ABI
+        shell: bash
         run: |
           set -euo pipefail
-          python -c "import bot; assert callable(getattr(bot, 'main', None)), 'bot.main() not found'; assert getattr(bot, 'AI_GATEWAY_CHAT_PATH', None) == '/chat', 'AI_GATEWAY_CHAT_PATH mismatch'; assert getattr(bot, 'AI_GATEWAY_STREAM_PATH', None) == '/generate_stream', 'AI_GATEWAY_STREAM_PATH mismatch'; print('Import check passed for bot.py')"
+          umask 077
+          tools=$(mktemp -d "$RUNNER_TEMP/telegram-tools.XXXXXX")
+          /usr/bin/python3.11 -m venv "$tools"
+          "$tools/bin/python" -m pip install --only-binary=:all: 'uv==0.10.9'
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          export PATH="$tools/bin:$PATH"
+          # Use a private origin at the exact CI SHA, including synthetic PR merge commits.
+          staging=$(mktemp -d "$RUNNER_TEMP/telegram-stage.XXXXXX")
+          git init --bare --initial-branch=ci "$staging/origin"
+          git push "$staging/origin" HEAD:refs/heads/ci
+          git clone --branch ci --no-local "$staging/origin" "$staging/source"
+          STAGE_REPO="$staging/source" BRANCH=ci COMMIT_SHA="$(git rev-parse HEAD)" \
+            bash scripts/deploy.sh --stage-only
 
-      - name: Lint (if linter is installed)
+      - name: Install binary dependencies and run both suites
+        shell: bash
         run: |
           set -euo pipefail
+          TEST_VERSION=3.11 bash scripts/check_runtime_ci.sh
+          TEST_VERSION="$(cat .python-version)" bash scripts/check_runtime_ci.sh
 
-          if python -m ruff --version >/dev/null 2>&1; then
-            python -m ruff check bot.py
-            exit 0
-          fi
-
-          if python -m flake8 --version >/dev/null 2>&1; then
-            python -m flake8 bot.py
-            exit 0
-          fi
-
-          if python -m pylint --version >/dev/null 2>&1; then
-            python -m pylint bot.py
-            exit 0
-          fi
-
-          echo 'No supported linter installed via project dependencies; skipping lint.'
-
-      - name: Pytest (if tests exist)
+  pr-check:
+    name: pr-check
+    if: always()
+    needs: [amd64, arm64-bookworm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all runtime checks
+        env:
+          AMD64: ${{ needs.amd64.result }}
+          ARM64: ${{ needs.arm64-bookworm.result }}
         run: |
-          set -euo pipefail
-
-          if find . -type f \( -name 'test_*.py' -o -name '*_test.py' \) | grep -q .; then
-            if python -m pytest --version >/dev/null 2>&1; then
-              python -m pytest -q
-              exit 0
-            fi
-            echo 'Test files exist but pytest is not installed via project dependencies.'
-            exit 1
-          fi
-
-          echo 'No pytest-style test files found; skipping tests.'
+          test "$AMD64" = success && test "$ARM64" = success

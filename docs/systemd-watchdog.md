@@ -55,8 +55,10 @@ WATCHDOG_PID or WATCHDOG_USEC environment values; systemd supplies them.
 
 Before proceeding, record operator confirmation that the notifier-capable build
 was deployed/restarted with watchdog disabled and is operating normally. Inspect
-Python 3.11+, pinned PTB 22.8 and dependency installation using the established
-deployment procedure. Review any newer application changes. Review the existing
+the application interpreter identity, pinned PTB 22.8 and dependency installation
+using the established deployment procedure. The CPython 3.14.11 migration keeps
+Python 3.11 for the transaction and recovery helper. The helper compares
+`/proc/MainPID/exe` with the expected executable on the actual service instance. Review any newer application changes. Review the existing
 restart and rate-limit policy, including later drop-ins, before staging a change.
 
 ## 2. Choose a budget and stage the candidate
@@ -125,7 +127,8 @@ are shared, but target system-scope validation is still an operator requirement.
 
 Do not execute these commands as part of ordinary GitHub Actions/deploy. Existing
 `scripts/deploy.sh` and `.github/workflows/deploy.yml` continue managing deployment
-and `10-deploy-runtime-env.conf` without installing this example. Once manually
+and append metadata through `90-deploy-runtime-env.conf`. Install this watchdog
+example only through the operator procedure above. Once manually
 enabled, later ordinary deploy restarts inherit the watchdog; disable it first
 before deploying an older or non-notifying build.
 

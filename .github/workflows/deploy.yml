@@ -3,6 +3,10 @@ name: Deploy
 on:
   workflow_dispatch:
     inputs:
+      app_dependencies_sha256:
+        description: "Approved APP_DEPENDENCIES_SHA256 from a stage-only run"
+        required: true
+        type: string
       app_dir:
         description: "Application directory on Raspberry Pi (optional; falls back to BOT_APP_DIR secret)"
         required: false
@@ -36,6 +40,7 @@ jobs:
       - name: Validate required secrets and resolve deploy inputs
         id: validate
         env:
+          INPUT_APP_DEPENDENCIES_SHA256: ${{ inputs.app_dependencies_sha256 }}
           INPUT_APP_DIR: ${{ github.event.inputs.app_dir }}
           INPUT_SERVICE_NAME: ${{ github.event.inputs.service_name }}
           INPUT_BRANCH: ${{ github.event.inputs.branch }}
@@ -72,7 +77,8 @@ jobs:
           branch="${INPUT_BRANCH:-main}"
           unit="${INPUT_SERVICE_NAME:-telegram-bot}"
           startup="${INPUT_STARTUP_WAIT_SECONDS:-3}"
-          if [[ ! "$resolved_app_dir" =~ ^(~)?/[a-zA-Z0-9_./+-]+$ ||
+          if [[ ! "$INPUT_APP_DEPENDENCIES_SHA256" =~ ^[0-9a-f]{64}$ ||
+                ! "$resolved_app_dir" =~ ^(~)?/[a-zA-Z0-9_./+-]+$ ||
                 ! "$branch" =~ ^[a-zA-Z0-9][a-zA-Z0-9_./+-]*$ ||
                 ! "$unit" =~ ^telegram-bot(\.service)?$ ||
                 ! "$startup" =~ ^[0-9]{1,2}$ ]] || (( 10#$startup > 15 )); then
@@ -82,6 +88,7 @@ jobs:
           git check-ref-format "refs/heads/$branch"
 
           {
+            echo "app_dependencies_sha256=$INPUT_APP_DEPENDENCIES_SHA256"
             echo "app_dir=$resolved_app_dir"
             echo "service_name=$unit"
             echo "branch=$branch"
@@ -132,6 +139,7 @@ jobs:
           STARTUP_WAIT_SECONDS: ${{ steps.validate.outputs.startup_wait_seconds }}
           COMMIT_SHA: ${{ steps.target.outputs.sha }}
           SCRIPT_SHA: ${{ github.sha }}
+          APP_DEPENDENCIES_SHA256: ${{ steps.validate.outputs.app_dependencies_sha256 }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SCRIPT_SHA"
@@ -142,8 +150,9 @@ jobs:
             trap '\''rm -rf -- "$work"'\'' EXIT
             tar -xf - -C "$work"
             export APP_DIR="$1" SERVICE_NAME="$2" BRANCH="$3" STARTUP_WAIT_SECONDS="$4" COMMIT_SHA="$5"
+            export APP_DEPENDENCIES_SHA256="$6"
             bash "$work/scripts/deploy.sh"
-          ' bash "$APP_DIR" "$SERVICE_NAME" "$BRANCH" "$STARTUP_WAIT_SECONDS" "$COMMIT_SHA"
+          ' bash "$APP_DIR" "$SERVICE_NAME" "$BRANCH" "$STARTUP_WAIT_SECONDS" "$COMMIT_SHA" "$APP_DEPENDENCIES_SHA256"
           git archive "$SCRIPT_SHA" scripts/deploy.sh scripts/deploy_transaction.py |
-            timeout 10m ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            timeout 15m ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
               "$PI_USER@$PI_HOST" "$remote"

@@ -12,13 +12,18 @@ the new tip before dispatching again.
   a normal Telegram command check. Verify the unit inventory privately. The
   reviewed unit is `telegram-bot.service`, with the checkout as WorkingDirectory.
   ExecStart must directly run `bot.py` using the checkout's `.venv/bin/python`,
-  `python3`, or `python3.11`. The deployer checks the configured executable and
-  arguments using unprivileged `busctl` and confirms the interpreter resolves to
-  the intended virtualenv before starting the bot. Its service user must be
-  the deploy user or root and able to traverse the private release path.
+  `python3` or the matching version-specific executable. Use a generic alias
+  for migration from 3.11 to 3.14. A unit pinned to `python3.11` fails before
+  downtime. The deployer checks the configured command through unprivileged
+  `busctl` and matches the running `/proc/MainPID/exe` inode against the expected
+  executable before accepting the active instance. Use the same account for
+  deployment and the service so the executable is inspectable. The deployment
+  aborts if it cannot prove that identity.
 - Use a clean, deploy-user-owned Git checkout with noninteractive access to
-  `origin`, Python 3.11, uv on PATH or in `~/.local/bin`, Bash, GNU tar, and
-  systemd's `busctl` with JSON support. Keep other Git, package and unit edits
+  `origin`, host Python 3.11, uv on PATH or in `~/.local/bin`, Bash, GNU tar, and
+  systemd's `busctl` with JSON support. Keep Debian's host Python for
+  `scripts/deploy.sh` and the transaction helper. The application virtualenv is
+  built from the verified CPython 3.14.11 installation described below. Keep other Git, package and unit edits
   paused during deployment/recovery. Keep live credentials and data outside Git.
 - The deployer manages only `90-deploy-runtime-env.conf`, which appends the
   checkout's `.deploy-runtime.env` after the existing EnvironmentFiles. The
@@ -47,21 +52,79 @@ du -sh .venv/ .deploy 2>/dev/null
 systemctl show telegram-bot.service -p MemoryCurrent -p MemoryMax
 ```
 
-Keep disk space for the live runtime, a full second virtualenv, staged source and
-wheel cache, plus retained backups. Measure a staged release on the Pi to size
-that headroom and confirm available RAM with the bot running. uv uses wheels only,
-at most two concurrent downloads and one installer worker. A missing compatible
-wheel or an install timeout aborts during staging. To check wheel compatibility
-on another host, using a Python 3.11 interpreter and glibc 2.28 as the ARM64
-minimum:
+Keep disk space for the interpreter, live and staged virtualenvs, staged source,
+wheel cache and retained backups. Run isolated staging while the current service is
+running and record free space, available RAM, swap and the stage footprint.
+uv uses wheels only, at most two concurrent downloads and one installer worker.
+Missing compatible wheels and resolve or install timeouts abort during staging.
+
+### Provision the private application interpreter
+
+Use the reviewed Python Build Standalone **20261215** release on native Linux
+ARM64 Debian Bookworm with glibc 2.36. Download the official
+`cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz`
+release asset into a private workspace. Verify the archive before extraction.
+If the official asset or a checksum differs, stop and record the discrepancy.
+Use a dedicated Telegram bot installation under the service account.
 
 ```bash
-wheel_check=$(mktemp -d)
-UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 \
-  uv --no-config pip install --python "$(command -v python3.11)" \
-  --target "$wheel_check" --python-platform aarch64-manylinux_2_28 \
-  --only-binary :all: -r requirements.txt
+set -euo pipefail
+umask 077
+archive='/private/path/cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz'
+runtime_root="$HOME/.local/share/telegram-ai-bot/runtime"
+prefix="$runtime_root/cpython-3.14.11-20261215"
+test "$(uname -m)" = aarch64
+test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+printf '%s  %s\n' 5426f31ae33f3ace9fed4fea4a381ba8d2592792778933de9e44ca20e2a1805c "$archive" |
+  sha256sum --check
+mkdir -p -m 700 "$runtime_root"
+test ! -e "$prefix"
+unpack=$(mktemp -d "$runtime_root/.provision.XXXXXX")
+tar -xf "$archive" --strip-components=1 -C "$unpack"
+(
+  cd "$unpack"
+  sha256sum --check <<'CHECKSUMS'
+cc9a7e89fa9f3b807638b25f6bee0ca227136f26f5ee1c96a9af385c091fc4c9  bin/python3.14
+b3238a8a55ff99dba17ed8d4fddcadb631dd1c1403de96a38b3812ef0855d525  lib/libpython3.14.so.1.0
+CHECKSUMS
+)
+chmod -R a-w "$unpack"
+mv -T --no-clobber "$unpack" "$prefix"
+test ! -e "$unpack"
 ```
+
+Use that default location for manual dispatch. For an alternate private Telegram
+runtime location in a direct invocation, set `APP_PYTHON` to its absolute
+`bin/python3.14` path. The helper verifies the executable and loaded libpython,
+GIL, ABI, exact final version, SQLite, base prefix and read-only layout before
+staging. Virtualenv validation separately checks the resolved executable. Interpreter
+provisioning is an operator step. The deployment uses only the pre-provisioned
+interpreter. Keep the prior runtime, including the existing 3.11 interpreter.
+
+### Stage and review the production resolution
+
+Create a clean clone in a private workspace on the target ABI. Use the reviewed
+bundle from the [cutover procedure](#approved-manual-cutover).
+
+```bash
+umask 077
+stage_root=$(mktemp -d "$HOME/telegram-stage.XXXXXX")
+git clone --branch main '<reviewed repository URL>' "$stage_root/source"
+test "$(git -C "$stage_root/source" rev-parse HEAD)" = "$target_sha"
+STAGE_REPO="$stage_root/source" BRANCH=main COMMIT_SHA="$target_sha" \
+  bash "$bundle/scripts/deploy.sh" --stage-only
+```
+
+Leave `APP_DIR` unset for staging. The helper uses a disposable sibling
+directory for the extracted source, dependencies and cache. It reads the clean
+staging checkout and the remote tip, and runs an offline import smoke check.
+It reports the exact staged SHA, runtime identity, installed versions,
+`APP_DEPENDENCIES_SHA256`, allocated disk and peak child RSS. The digest covers
+the runtime identity and the complete binary-only dependency lock with approved
+distribution hashes. Every installed wheel must match a hash in the lock.
+Review and record the stage result and run the full synthetic suite on both
+interpreters before approving that digest. The ARM64 PR job exercises staging
+on the same OS ABI. The Pi run on the merged SHA is a separate acceptance gate.
 
 ### Passwordless sudo
 
@@ -99,37 +162,53 @@ git fetch --no-tags origin refs/heads/main
 git rev-parse --verify 'FETCH_HEAD^{commit}'
 script_sha='<full reviewed deployment-script commit>'
 target_sha='<full approved main tip>'
+approved_digest='<reviewed APP_DEPENDENCIES_SHA256 from staging>'
 bundle=$(mktemp -d "$HOME/telegram-deploy.XXXXXX")
 git archive "$script_sha" scripts/deploy.sh scripts/deploy_transaction.py |
   tar -xf - -C "$bundle"
 bash -n "$bundle/scripts/deploy.sh"
 APP_DIR="$PWD" BRANCH=main SERVICE_NAME=telegram-bot COMMIT_SHA="$target_sha" \
-  bash "$bundle/scripts/deploy.sh"
+  APP_DEPENDENCIES_SHA256="$approved_digest" bash "$bundle/scripts/deploy.sh"
 ```
 
-Staging uses the target’s `requirements.txt` and the complete resolved package
-set. This includes pytest while it is a direct requirement there. CI uses
-`requirements-dev.txt`. Staged import checks run without the live environment
-or external requests. The active bot keeps running during staging.
+For workflow dispatch, supply the same value in `app_dependencies_sha256`.
+A missing or different digest aborts before systemd stops the bot. Staging uses
+the target's `requirements.txt`, including pytest as a direct requirement.
+CI also resolves `requirements-dev.txt`. Staged application imports use synthetic
+local state and block network and subprocess access. The bot keeps running
+while staging takes place.
 
 The deployer takes an exclusive lock on the checkout directory. A verified
-release retains `resolved.txt` and `verified.json`, including its commit,
-effective policy and service instance. The first verified package set per SHA
-is recorded in `.deploy/resolved/<sha>.txt` and used as version constraints
-when rebuilding that revision. These are version records; wheel selection is
-platform-specific. A same-revision deployment skips only with matching clean
-source, the exact active release symlink, dependency consistency and recorded
-versions, exact metadata and effective EnvironmentFile order, and the previously
-verified active/running instance. With watchdog enabled it also checks freshness
+release retains `resolved.txt`, `requirements.lock`, `runtime.json` and
+`verified.json`. The lock is cached under a name containing the source SHA,
+runtime build and approved digest. Retain historical `<sha>.txt` version
+manifests with the prior releases. A same-revision deployment skips only if
+the clean source, active release symlink, runtime and approved dependency
+evidence, metadata and file order, and verified running executable and service
+instance all match. With watchdog enabled it also checks freshness
 and advancement relative to the recorded heartbeat baseline.
 
 Cutover stops and starts only the configured bot. A new invocation with enabled
 watchdog must receive an advancing monotonic watchdog timestamp within the
 effective watchdog window plus a short sampling allowance. PID and restart count
 must stay stable. With watchdog disabled, the result reports startup verification.
-A heartbeat confirms receipt by systemd. Confirm a normal Telegram command
-separately with the operator. Avoid API probes, journal dumps, process arguments
-and environment dumps in deployment evidence.
+Observe the actual runtime and effective metadata again after cutover. Sample
+MainPID, NRestarts and the received watchdog timestamp for at least two complete
+watchdog windows. Check for a stable PID, no restarts, advancing timestamps and
+no pending transaction. Confirm normal `/version` and `/health` with the
+operator after separate approval. Avoid API probes, duplicate polling
+consumers, notification claims, raw journals, process arguments and environment
+dumps in deployment evidence.
+
+Before cutover, use the actual service configuration privately to locate
+`LOCAL_DATA_DIR` and the configuration backup sources. Take a private copy of
+`bot_state.json` by reading one complete file, since the bot publishes writes
+with atomic replacement. Parse the copy with 3.11, verify its expected state
+structure and record a digest and backup permissions privately. Retain an
+access-restricted configuration backup and validate its integrity before
+cutover. Verify continuity of sessions and settings against the snapshot after
+cutover, accounting for legitimate live writes. Keep state data, configuration
+contents and backup digests within the operator's private records.
 
 ## Recovery and retention
 
@@ -138,8 +217,9 @@ restored and verified. Exit **2** means an interruption or pending recovery.
 A forced kill may yield the operating system’s signal exit status. Always check
 the private journal when outcome is uncertain. Recovery restores the prior
 source ref, exact physical or symlink `.venv` entry, previous package inventory
-and metadata, then starts the prior bot and verifies the recorded policy and
-heartbeat if enabled. If the transaction added `90-deploy-runtime-env.conf`,
+and metadata, then starts the prior bot and verifies the previous executable,
+recorded policy and heartbeat if enabled. Recovery uses the retained host helper
+and old virtualenv independently of CPython 3.14 or a dependency approval. If the transaction added `90-deploy-runtime-env.conf`,
 rollback removes that file and verifies the original effective EnvironmentFile
 order before starting the prior bot. If the file was already present, it remains
 in place. Use the original reviewed transaction bundle for recovery.
@@ -184,11 +264,7 @@ with no pending transaction.
 
 ## Verification record
 
-The Python 3.11 cross-platform uv check above resolved and installed 14
-binary-wheel distributions for `aarch64-manylinux_2_28`. This verifies
-wheel availability, including PTB 22.8, python-dotenv 1.2.4 and httpx 0.28.1.
-Pi resource use, real systemd/sudo behavior and operator Telegram responses
-require a separately approved Pi rollout. Keep
-[telegram-ai-bot #144](https://github.com/k11tos/telegram-ai-bot/issues/144) and
-[home_service #22](https://github.com/k11tos/home_service/issues/22) open for
-their respective live acceptance gates.
+Use the PR's native ARM64 and AMD64 logs for the runtime, exact checkout SHA,
+resolved wheel inventories, pytest results and warning details. Record isolated
+Pi staging, live resource headroom, backup integrity and operational verification
+under [telegram-ai-bot #146](https://github.com/k11tos/telegram-ai-bot/issues/146).
