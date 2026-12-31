@@ -95,9 +95,9 @@ test ! -e "$unpack"
 
 Use that default location for manual dispatch. For an alternate private Telegram
 runtime location in a direct invocation, set `APP_PYTHON` to its absolute
-`bin/python3.14` path. The helper verifies the executable and loaded libpython,
-GIL, ABI, exact final version, SQLite, base prefix and read-only layout before
-staging. Virtualenv validation separately checks the resolved executable. Interpreter
+`bin/python3.14` path. The helper verifies the executable and libpython hashes, the file that provides
+the running CPython code, GIL, ABI, exact final version, SQLite, base prefix and
+read-only layout before staging. Virtualenv validation separately checks the resolved executable. Interpreter
 provisioning is an operator step. The deployment uses only the pre-provisioned
 interpreter. Keep the prior runtime, including the existing 3.11 interpreter.
 

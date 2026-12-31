@@ -2,6 +2,10 @@
 
 import hashlib
 import json
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +38,9 @@ def runtime(tmp_path, monkeypatch):
         "version": [3, 14, 11, "final", 0],
         "gil": [0, True],
         "base_prefix": str(prefix),
-        "base_executable": str(executable),
+        "base_executable_matches": True,
+        "core_provider": "library",
+        "sqlite_works": True,
         "abi": "cpython-314-aarch64-linux-gnu",
         "sqlite": [3, 40, 1],
     }
@@ -43,7 +49,7 @@ def runtime(tmp_path, monkeypatch):
     def run(command, message, *, env, capture):
         calls.append(command[0])
         assert command[:4] == (str(executable), "-I", "-S", "-B")
-        assert command[-1] == str(library)
+        assert command[-2:] == (str(executable), str(library))
         return json.dumps(probe).encode()
 
     monkeypatch.setattr(deploy, "run", run)
@@ -70,14 +76,48 @@ def test_collects_verified_runtime_identity(runtime):
     ("gil", [1, True]),
     ("gil", [0, False]),
     ("abi", "cpython-314-x86_64-linux-gnu"),
-    ("base_prefix", "/elsewhere"),
-    ("base_executable", "/usr/bin/python3"),
-    ("sqlite", [3, 39, 0]),
 ])
 def test_rejects_unapproved_probe(runtime, field, value):
     runtime[2][field] = value
     with pytest.raises(deploy.DeployError, match="interpreter identity differs"):
         deploy.approved_runtime()
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("base_prefix", "/elsewhere", "executable or base prefix differs"),
+    ("base_executable_matches", False, "executable or base prefix differs"),
+    ("core_provider", None, "unapproved file"),
+    ("sqlite", [3, 39, 0], "SQLite check failed"),
+    ("sqlite_works", False, "SQLite check failed"),
+])
+def test_rejects_runtime_file_and_sqlite_mismatches(runtime, field, value, message):
+    runtime[2][field] = value
+    with pytest.raises(deploy.DeployError, match=message):
+        deploy.approved_runtime()
+
+
+def test_probe_identifies_the_real_interpreter_and_symbol_provider(tmp_path):
+    executable = Path(sys.executable).resolve(strict=True)
+    library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+    alias = tmp_path / "python-alias"
+    alias.symlink_to(executable)
+
+    def probe(expected_executable, expected_library):
+        result = subprocess.check_output(
+            (str(executable), "-I", "-S", "-B", "-c", deploy.RUNTIME_PROBE,
+             str(expected_executable), str(expected_library)),
+            env=deploy.PYTHON_ENV, timeout=10,
+        )
+        return json.loads(result)
+
+    evidence = probe(alias, library)
+    assert evidence["base_executable_matches"]
+    assert evidence["core_provider"] in {"executable", "library"}
+    assert evidence["sqlite_works"]
+
+    mismatch = probe(tmp_path / "missing-executable", tmp_path / "missing-library")
+    assert not mismatch["base_executable_matches"]
+    assert mismatch["core_provider"] is None
 
 
 @pytest.mark.parametrize("index", [0, 1])

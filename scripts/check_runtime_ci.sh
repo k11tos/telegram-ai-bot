@@ -30,7 +30,9 @@ for profile in prod dev; do
   if [[ "$profile" == dev ]]; then requirements=requirements-dev.txt; fi
   "$python" -m venv "$work/$profile"
   venv_python="$work/$profile/bin/python"
-  "$venv_python" -m pip install --only-binary=:all: --report "$work/$profile.json" -r "$requirements"
+  /usr/bin/time -f "$profile install peak RSS (KiB): %M" \
+    "$venv_python" -m pip install --only-binary=:all: --report "$work/$profile.json" -r "$requirements"
+  du -sh "$work/$profile"
   "$venv_python" -m pip check
   "$HOST_PYTHON" -I - "$work/$profile.json" "$profile" <<'PY'
 import hashlib

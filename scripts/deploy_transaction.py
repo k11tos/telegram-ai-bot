@@ -247,6 +247,61 @@ def executable_identity(executable):
     return [info.st_dev, info.st_ino, sha256_file(executable)]
 
 
+RUNTIME_PROBE = """
+from contextlib import closing
+import ctypes
+import json
+import os
+import sqlite3
+import sys
+import sysconfig
+
+
+def same_file(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+class DlInfo(ctypes.Structure):
+    _fields_ = [("filename", ctypes.c_char_p), ("base", ctypes.c_void_p),
+                ("symbol", ctypes.c_char_p), ("address", ctypes.c_void_p)]
+
+
+executable, library = sys.argv[1:]
+dladdr = ctypes.CDLL(None).dladdr
+dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+dladdr.restype = ctypes.c_int
+info = DlInfo()
+provider = None
+# The executable can provide CPython symbols even when the installation also
+# ships libpython. Identify the actual provider without relying on pathname
+# spelling in /proc/self/maps.
+if dladdr(ctypes.pythonapi.Py_GetVersion, ctypes.byref(info)) and info.filename:
+    filename = os.fsdecode(info.filename)
+    if same_file(filename, executable):
+        provider = "executable"
+    elif same_file(filename, library):
+        provider = "library"
+
+with closing(sqlite3.connect(":memory:")) as database:
+    sqlite_works = database.execute("SELECT sqlite_version()").fetchone() == (sqlite3.sqlite_version,)
+
+print(json.dumps({
+    "implementation": sys.implementation.name,
+    "version": sys.version_info[:],
+    "gil": [sysconfig.get_config_var("Py_GIL_DISABLED") or 0, getattr(sys, "_is_gil_enabled", lambda: None)()],
+    "base_prefix": sys.base_prefix,
+    "base_executable_matches": same_file("/proc/self/exe", executable),
+    "abi": sysconfig.get_config_var("SOABI"),
+    "core_provider": provider,
+    "sqlite": sqlite3.sqlite_version_info,
+    "sqlite_works": sqlite_works,
+}))
+"""
+
+
 def approved_runtime():
     default = Path.home() / ".local/share/telegram-ai-bot/runtime" / f"cpython-{APP_VERSION}-{APP_BUILD}"
     executable = Path(os.environ.get("APP_PYTHON", str(default / "bin/python3.14")))
@@ -265,35 +320,24 @@ def approved_runtime():
                 and not info.st_mode & 0o222, "Application interpreter installation must be read-only")
     require(os.access(executable, os.X_OK) and sha256_file(executable) == APP_EXE_SHA256
             and sha256_file(library) == APP_LIB_SHA256, "Application interpreter or library digest differs")
-    probe = json.loads(run((str(executable), "-I", "-S", "-B", "-c", """
-import json, os, sqlite3, sys, sysconfig
-from pathlib import Path
-
-library = Path(sys.argv[1])
-loaded = [entry.split(maxsplit=5)[-1] for entry in Path("/proc/self/maps").read_text().splitlines()
-          if str(library) in entry]
-assert str(library) in loaded
-assert sqlite3.connect(":memory:").execute("SELECT sqlite_version()").fetchone() == (sqlite3.sqlite_version,)
-print(json.dumps({
-    "implementation": sys.implementation.name,
-    "version": sys.version_info[:],
-    "gil": [sysconfig.get_config_var("Py_GIL_DISABLED") or 0, sys._is_gil_enabled()],
-    "base_prefix": sys.base_prefix,
-    "base_executable": str(Path("/proc/self/exe").resolve(strict=True)),
-    "abi": sysconfig.get_config_var("SOABI"),
-    "sqlite": sqlite3.sqlite_version_info,
-}))
-""", str(library)), "Application interpreter probe failed", env=PYTHON_ENV, capture=True))
+    probe = json.loads(run(
+        (str(executable), "-I", "-S", "-B", "-c", RUNTIME_PROBE, str(executable), str(library)),
+        "Application interpreter could not start or load its standard library", env=PYTHON_ENV, capture=True,
+    ))
+    require(probe["base_executable_matches"] and probe["base_prefix"] == str(prefix),
+            "Application interpreter executable or base prefix differs")
+    require(probe["core_provider"] in {"executable", "library"},
+            "Application interpreter loaded CPython code from an unapproved file")
+    require(probe["sqlite_works"] and tuple(probe["sqlite"]) >= (3, 40, 1),
+            "Application interpreter SQLite check failed")
     require(probe["implementation"] == "cpython"
             and probe["version"] == [3, 14, 11, "final", 0]
             and probe["gil"] == [0, True]
-            and probe["base_prefix"] == str(prefix)
-            and probe["base_executable"] == str(executable)
-            and probe["abi"] == f"cpython-314-{APP_ARCH}-linux-gnu"
-            and tuple(probe["sqlite"]) >= (3, 40, 1), "Application interpreter identity differs")
+            and probe["abi"] == f"cpython-314-{APP_ARCH}-linux-gnu",
+            "Application interpreter identity differs")
     identity = {
         "version": APP_VERSION, "build": APP_BUILD, "abi": probe["abi"], "glibc": APP_GLIBC,
-        "sqlite": ".".join(map(str, probe["sqlite"])),
+        "sqlite": ".".join(map(str, probe["sqlite"])), "core_provider": probe["core_provider"],
         "archive_sha256": APP_ARCHIVE_SHA256, "executable_sha256": APP_EXE_SHA256,
         "library_sha256": APP_LIB_SHA256,
     }
