@@ -1,10 +1,13 @@
 # Telegram bot deployment on Raspberry Pi
 
 Use the **Deploy** workflow’s manual dispatch from a reviewed ref. Its workflow
-commit supplies both deployment scripts. The selected branch supplies application
-source. The runner records both full SHAs, and the Pi checks the target against
-the remote before staging and again before cutover. If the branch moves, review
-the new tip before dispatching again.
+commit supplies both deployment scripts. Set `approved_commit_sha` to the full
+lowercase 40-character SHA of the reviewed and staged application commit. The
+runner checks that the selected branch tip exactly matches that SHA before
+connecting to Tailscale or SSH. It records both full SHAs and passes the approved
+application SHA to the Pi, which checks the remote before staging and again
+before cutover. If the branch moves, review and stage the new tip before
+dispatching again.
 
 ## Prerequisites
 
@@ -171,9 +174,12 @@ APP_DIR="$PWD" BRANCH=main SERVICE_NAME=telegram-bot COMMIT_SHA="$target_sha" \
   APP_DEPENDENCIES_SHA256="$approved_digest" bash "$bundle/scripts/deploy.sh"
 ```
 
-For workflow dispatch, supply the same value in `app_dependencies_sha256`.
-A missing or different digest aborts before systemd stops the bot. Staging uses
-the target's `requirements.txt`, including pytest as a direct requirement.
+For workflow dispatch, supply `target_sha` in `approved_commit_sha` and
+`approved_digest` in `app_dependencies_sha256`. Source approval applies to the
+exact commit, even when successive commits have identical requirements. A
+missing or different dependency digest aborts before systemd stops the bot.
+Staging uses the target's `requirements.txt`, including pytest as a direct
+requirement.
 CI also resolves `requirements-dev.txt`. Staged application imports use synthetic
 local state and block network and subprocess access. The bot keeps running
 while staging takes place.

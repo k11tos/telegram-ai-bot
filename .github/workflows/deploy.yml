@@ -3,6 +3,10 @@ name: Deploy
 on:
   workflow_dispatch:
     inputs:
+      approved_commit_sha:
+        description: "Full lowercase SHA of the reviewed and staged application commit"
+        required: true
+        type: string
       app_dependencies_sha256:
         description: "Approved APP_DEPENDENCIES_SHA256 from a stage-only run"
         required: true
@@ -40,6 +44,7 @@ jobs:
       - name: Validate required secrets and resolve deploy inputs
         id: validate
         env:
+          INPUT_APPROVED_COMMIT_SHA: ${{ inputs.approved_commit_sha }}
           INPUT_APP_DEPENDENCIES_SHA256: ${{ inputs.app_dependencies_sha256 }}
           INPUT_APP_DIR: ${{ github.event.inputs.app_dir }}
           INPUT_SERVICE_NAME: ${{ github.event.inputs.service_name }}
@@ -51,6 +56,11 @@ jobs:
           BOT_APP_DIR: ${{ secrets.BOT_APP_DIR }}
         run: |
           set -euo pipefail
+
+          if [[ ! "${INPUT_APPROVED_COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Error: approved_commit_sha must be a full lowercase 40-character commit SHA." >&2
+            exit 1
+          fi
 
           if [[ -z "${PI_HOST:-}" ]]; then
             echo "Error: required secret PI_HOST is missing." >&2
@@ -88,6 +98,7 @@ jobs:
           git check-ref-format "refs/heads/$branch"
 
           {
+            echo "approved_commit_sha=$INPUT_APPROVED_COMMIT_SHA"
             echo "app_dependencies_sha256=$INPUT_APP_DEPENDENCIES_SHA256"
             echo "app_dir=$resolved_app_dir"
             echo "service_name=$unit"
@@ -99,12 +110,19 @@ jobs:
         id: target
         env:
           BRANCH: ${{ steps.validate.outputs.branch }}
+          APPROVED_COMMIT_SHA: ${{ steps.validate.outputs.approved_commit_sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags --refmap= origin "refs/heads/$BRANCH"
           target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-          printf 'sha=%s\n' "$target" >> "$GITHUB_OUTPUT"
-          printf 'Deployment script commit %s, application target %s\n' "$(git rev-parse HEAD)" "$target"
+          if [[ "$target" != "$APPROVED_COMMIT_SHA" ]]; then
+            printf 'Error: branch %s tip %s differs from approved commit %s.\n' \
+              "$BRANCH" "$target" "$APPROVED_COMMIT_SHA" >&2
+            exit 1
+          fi
+          printf 'sha=%s\n' "$APPROVED_COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Deployment script commit %s, application target %s\n' \
+            "$(git rev-parse HEAD)" "$APPROVED_COMMIT_SHA"
 
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
