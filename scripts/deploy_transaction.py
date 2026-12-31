@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -27,6 +28,15 @@ SYSTEMD_BUS = "org.freedesktop.systemd1"
 UNIT_OBJECT = "/org/freedesktop/systemd1/unit/telegram_2dbot_2eservice"
 RUNTIME_ENV = ".deploy-runtime.env"
 SHA = r"[0-9a-f]{40}"
+SHA256 = r"[0-9a-f]{64}"
+APP_VERSION = "3.14.11"
+APP_BUILD = "20261215"
+APP_ARCH = "aarch64"
+APP_GLIBC = "glibc 2.36"
+APP_ARCHIVE_SHA256 = "5426f31ae33f3ace9fed4fea4a381ba8d2592792778933de9e44ca20e2a1805c"
+APP_EXE_SHA256 = "cc9a7e89fa9f3b807638b25f6bee0ca227136f26f5ee1c96a9af385c091fc4c9"
+APP_LIB_SHA256 = "b3238a8a55ff99dba17ed8d4fddcadb631dd1c1403de96a38b3812ef0855d525"
+PYTHON_ENV = {"PATH": os.defpath, "LC_ALL": "C", "PYTHON_DOTENV_DISABLED": "1"}
 RELEASE_ID = SHA + r"\.[a-z0-9_]{8}"
 SAFE_PATH = r"/[a-zA-Z0-9_./+-]+"
 SUDO = ("sudo", "-n", "-k")
@@ -227,6 +237,119 @@ def private_directory(path, *, create=False):
             and not info.st_mode & 0o077, "Unsafe deployment state directory")
 
 
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def executable_identity(executable):
+    info = executable.stat()
+    return [info.st_dev, info.st_ino, sha256_file(executable)]
+
+
+RUNTIME_PROBE = """
+from contextlib import closing
+import ctypes
+import json
+import os
+import sqlite3
+import sys
+import sysconfig
+
+
+def same_file(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+class DlInfo(ctypes.Structure):
+    _fields_ = [("filename", ctypes.c_char_p), ("base", ctypes.c_void_p),
+                ("symbol", ctypes.c_char_p), ("address", ctypes.c_void_p)]
+
+
+executable, library = sys.argv[1:]
+dladdr = ctypes.CDLL(None).dladdr
+dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+dladdr.restype = ctypes.c_int
+info = DlInfo()
+provider = None
+# The executable can provide CPython symbols even when the installation also
+# ships libpython. Identify the actual provider without relying on pathname
+# spelling in /proc/self/maps.
+if dladdr(ctypes.pythonapi.Py_GetVersion, ctypes.byref(info)) and info.filename:
+    filename = os.fsdecode(info.filename)
+    if same_file(filename, executable):
+        provider = "executable"
+    elif same_file(filename, library):
+        provider = "library"
+
+with closing(sqlite3.connect(":memory:")) as database:
+    sqlite_works = database.execute("SELECT sqlite_version()").fetchone() == (sqlite3.sqlite_version,)
+
+print(json.dumps({
+    "implementation": sys.implementation.name,
+    "version": sys.version_info[:],
+    "gil": [sysconfig.get_config_var("Py_GIL_DISABLED") or 0, getattr(sys, "_is_gil_enabled", lambda: None)()],
+    "base_prefix": sys.base_prefix,
+    "base_executable_matches": same_file("/proc/self/exe", executable),
+    "abi": sysconfig.get_config_var("SOABI"),
+    "core_provider": provider,
+    "sqlite": sqlite3.sqlite_version_info,
+    "sqlite_works": sqlite_works,
+}))
+"""
+
+
+def approved_runtime():
+    default = Path.home() / ".local/share/telegram-ai-bot/runtime" / f"cpython-{APP_VERSION}-{APP_BUILD}"
+    executable = Path(os.environ.get("APP_PYTHON", str(default / "bin/python3.14")))
+    prefix = executable.parent.parent
+    library = prefix / "lib/libpython3.14.so.1.0"
+    require(re.fullmatch(SAFE_PATH, str(executable)) and executable.name == "python3.14"
+            and executable.parent.name == "bin" and executable.resolve() == executable
+            and library.resolve() == library, "Invalid application interpreter layout")
+    require(executable.is_file() and library.is_file(), "Approved application runtime is not provisioned")
+    require(os.uname().machine == APP_ARCH and os.confstr("CS_GNU_LIBC_VERSION") == APP_GLIBC,
+            "Unsupported application runtime host ABI")
+    for path in (prefix, executable.parent, library.parent, executable, library):
+        info = path.lstat()
+        expected_type = stat.S_ISREG if path in (executable, library) else stat.S_ISDIR
+        require(expected_type(info.st_mode) and info.st_uid in (0, os.getuid())
+                and not info.st_mode & 0o222, "Application interpreter installation must be read-only")
+    require(os.access(executable, os.X_OK) and sha256_file(executable) == APP_EXE_SHA256
+            and sha256_file(library) == APP_LIB_SHA256, "Application interpreter or library digest differs")
+    probe = json.loads(run(
+        (str(executable), "-I", "-S", "-B", "-c", RUNTIME_PROBE, str(executable), str(library)),
+        "Application interpreter could not start or load its standard library", env=PYTHON_ENV, capture=True,
+    ))
+    require(probe["base_executable_matches"] and probe["base_prefix"] == str(prefix),
+            "Application interpreter executable or base prefix differs")
+    require(probe["core_provider"] in {"executable", "library"},
+            "Application interpreter loaded CPython code from an unapproved file")
+    require(probe["sqlite_works"] and tuple(probe["sqlite"]) >= (3, 40, 1),
+            "Application interpreter SQLite check failed")
+    require(probe["implementation"] == "cpython"
+            and probe["version"] == [3, 14, 11, "final", 0]
+            and probe["gil"] == [0, True]
+            and probe["abi"] == f"cpython-314-{APP_ARCH}-linux-gnu",
+            "Application interpreter identity differs")
+    identity = {
+        "version": APP_VERSION, "build": APP_BUILD, "abi": probe["abi"], "glibc": APP_GLIBC,
+        "sqlite": ".".join(map(str, probe["sqlite"])), "core_provider": probe["core_provider"],
+        "archive_sha256": APP_ARCHIVE_SHA256, "executable_sha256": APP_EXE_SHA256,
+        "library_sha256": APP_LIB_SHA256,
+    }
+    return executable, identity
+
+
+def resolution_digest(identity, lock):
+    # The identity is portable between equivalent installations on different paths.
+    header = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(header + b"\n" + lock).hexdigest()
+
+
 class Deployment:
     def __init__(self, path, startup):
         self.app = path
@@ -321,7 +444,7 @@ class Deployment:
         require(len(commands) == 1 and isinstance(commands[0], list) and len(commands[0]) == 10,
                 "ExecStart must contain one reviewed bot launch")
         executable, argv, ignore_failure = commands[0][:3]
-        python_paths = {str(self.venv / "bin" / name) for name in ("python", "python3", "python3.11")}
+        python_paths = {str(self.venv / "bin" / name) for name in ("python", "python3", "python3.11", "python3.14")}
         require(isinstance(executable, str) and executable in python_paths and ignore_failure is False
                 and isinstance(argv, list) and len(argv) >= 2 and argv[0] == executable
                 and argv[-1] in ("bot.py", str(self.app / "bot.py"))
@@ -334,6 +457,14 @@ class Deployment:
         executable = bin_dir / Path(state["Launch"][0]).name
         require(os.access(executable, os.X_OK) and os.path.samefile(executable, bin_dir / "python"),
                 "Configured interpreter does not match the intended virtualenv")
+
+    def check_running_executable(self, state, expected):
+        self.active(state)
+        try:
+            matches = os.path.samefile(Path("/proc") / state["MainPID"] / "exe", expected)
+        except OSError:
+            matches = False
+        require(matches, "Running MainPID executable differs or is inaccessible")
 
     def check_metadata_removals(self):
         removals = self.service_property("UnsetEnvironment", "as")
@@ -394,7 +525,8 @@ class Deployment:
         require(files == expected_files, "Effective EnvironmentFile order changed")
         self.check_metadata_removals()
 
-    def observe(self, baseline, first, expected_files):
+    def observe(self, baseline, first, expected_files, executable):
+        self.check_running_executable(first, executable)
         watchdog = seconds(first["WatchdogUSec"])
         expected = [first[key] for key in INSTANCE]
         require(first["NRestarts"] == "0", "Unexpected automatic restart")
@@ -406,7 +538,7 @@ class Deployment:
             require(first["EnvironmentFiles"] == expected_files, "Effective EnvironmentFile order changed")
             time.sleep(min(1, max(0, deadline - time.monotonic())))
             current = self.show()
-            self.active(current)
+            self.check_running_executable(current, executable)
             require([current[key] for key in INSTANCE] == expected
                     and self.policy(current) == baseline, "Service instance or policy changed")
             require(current["EnvironmentFiles"] == expected_files, "Effective EnvironmentFile order changed")
@@ -452,12 +584,11 @@ class Deployment:
     def python(self, venv, cwd, *command):
         return run((str(venv / "bin/python"), "-I", "-B", *command),
                    "Isolated Python validation failed", cwd=cwd, capture=True,
-                   env={"PATH": os.defpath, "HOME": str(cwd), "LC_ALL": "C",
-                        "PYTHON_DOTENV_DISABLED": "1", "LOCAL_DATA_DIR": str(cwd / "smoke-data")})
+                   env={**PYTHON_ENV, "HOME": str(cwd), "LOCAL_DATA_DIR": str(cwd / "smoke-data")})
 
     def uv(self, *command, timeout=12, capture=False):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("UV_", "PYTHON", "PIP_")) and k not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}
+               if not k.startswith(("UV_", "PYTHON", "PIP_", "LD_")) and k not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}
         env.update(UV_CONCURRENT_DOWNLOADS="2", UV_CONCURRENT_INSTALLS="1", UV_CONCURRENT_BUILDS="1",
                    UV_CACHE_DIR=str(self.state / "cache"), LC_ALL="C")
         return run(("uv", "--no-config", "--no-python-downloads", *command),
@@ -473,9 +604,17 @@ class Deployment:
                 "Unexpected package inventory")
         return ("\n".join(sorted(lines)) + "\n").encode()
 
-    def validate_packages(self, venv, requirements, cwd):
-        self.python(venv, cwd, "-c", "import sys; assert sys.version_info[:2] == (3, 11); "
-                    "assert sys.prefix != sys.base_prefix")
+    def validate_packages(self, venv, requirements, cwd, executable):
+        require(os.path.samefile(venv / "bin/python", executable),
+                "Candidate virtualenv does not use the approved executable")
+        self.python(venv, cwd, "-c", """
+import sys
+from pathlib import Path
+
+assert sys.prefix != sys.base_prefix
+assert Path(sys.base_prefix).resolve() == Path(sys.argv[1]).parent.parent
+assert Path("/proc/self/exe").samefile(sys.argv[1])
+""", str(executable))
         python = str(venv / "bin/python")
         self.uv("pip", "check", "--python", python)
         # With an empty cache and no distribution sources, uv can only resolve
@@ -484,7 +623,7 @@ class Deployment:
                 "--only-binary", ":all:", "--python", python, "-r", str(requirements))
         return self.inventory(venv)
 
-    def stage(self, release, target, tree, resolved):
+    def stage(self, release, target, tree, app_runtime, resolved=None, approved=None):
         source = release / "source"
         source.mkdir()
         archive = release / "source.tar"
@@ -492,6 +631,8 @@ class Deployment:
         run(("tar", "-xf", str(archive), "-C", str(source)), "Could not extract reviewed source")
         archive.unlink()
         self.verify_source(source, tree)
+        require((source / ".python-version").read_bytes() == f"{APP_VERSION}\n".encode(),
+                "Staged source declares a different application runtime")
         requirements = source / "requirements.txt"
         # Only named index requirements. Includes, URLs and installer options
         # could otherwise pull material from outside this staged Git tree.
@@ -499,13 +640,22 @@ class Deployment:
             line = line.partition("#")[0].strip()
             require(not line or re.fullmatch(r"[A-Za-z0-9_.-]+(?:[<>=!~][A-Za-z0-9_.+!,<>=~*-]+)?",
                                             line), "Unsupported production requirement")
+        executable, identity = app_runtime
         venv = release / "venv"
-        self.uv("venv", "--python", shutil.which("python3.11"), str(venv))
-        constraints = ("-c", str(resolved)) if present(resolved) else ()
-        self.uv("pip", "install", "--python", str(venv / "bin/python"),
-                "--only-binary", ":all:", "-r", str(requirements), *constraints, timeout=110)
-        installed = self.validate_packages(venv, requirements, source)
-        require(not constraints or installed == resolved.read_bytes(), "Resolved package set differs")
+        python = str(venv / "bin/python")
+        self.uv("venv", "--python", str(executable), str(venv))
+        lock = resolved.read_bytes() if resolved is not None and present(resolved) else self.uv(
+            "pip", "compile", "--generate-hashes", "--no-header", "--no-annotate",
+            "--only-binary", ":all:", "--python", python, str(requirements),
+            capture=True, timeout=110,
+        )
+        digest = resolution_digest(identity, lock)
+        require(approved is None or approved == digest, "Production dependency digest differs")
+        lock_path = release / "requirements.lock"
+        write(lock_path, lock)
+        self.uv("pip", "install", "--python", python, "--only-binary", ":all:",
+                "--require-hashes", "-r", str(lock_path), timeout=110)
+        installed = self.validate_packages(venv, requirements, source, executable)
         self.python(venv, source, "-c", """
 import sys
 
@@ -524,7 +674,8 @@ assert bot.AI_GATEWAY_CHAT_PATH == "/chat"
 assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
 """)
         write(release / "resolved.txt", installed)
-        return installed
+        write(release / "runtime.json", json.dumps(identity, sort_keys=True).encode())
+        return installed, digest
 
     def safe_venv(self):
         require(self.venv.is_dir() and os.access(self.venv / "bin/python", os.X_OK)
@@ -546,7 +697,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 and self.inventory(self.venv) == installed,
                 "Runtime metadata or installed package set differs")
 
-    def can_skip(self, target, tree, runtime, resolved):
+    def can_skip(self, target, tree, runtime, resolved, app_runtime, approved):
+        executable, identity = app_runtime
         try:
             require(self.head() == target and self.venv.is_symlink() and resolved.is_file(),
                     "No verified candidate")
@@ -557,12 +709,20 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
             private_directory(release)
             safe_file(release / "verified.json")
             evidence = json.loads((release / "verified.json").read_bytes())
-            self.identity(target, tree, release, runtime, resolved.read_bytes())
-            installed = self.validate_packages(self.venv, self.app / "requirements.txt", release)
-            require(installed == (release / "resolved.txt").read_bytes() == resolved.read_bytes(),
-                    "Verified dependency evidence differs")
+            for name in ("requirements.lock", "resolved.txt", "runtime.json"):
+                safe_file(release / name)
+            lock = resolved.read_bytes()
+            require(evidence["dependencies_sha256"] == approved == resolution_digest(identity, lock)
+                    and lock == (release / "requirements.lock").read_bytes()
+                    and json.loads((release / "runtime.json").read_bytes()) == identity,
+                    "Verified runtime or dependency evidence differs")
+            installed = (release / "resolved.txt").read_bytes()
+            self.identity(target, tree, release, runtime, installed)
+            require(self.validate_packages(self.venv, self.app / "requirements.txt", release,
+                                           executable) == installed,
+                    "Verified dependency inventory differs")
             state = self.show()
-            self.active(state)
+            self.check_running_executable(state, executable)
             self.effective_metadata(state, evidence["environment_files"])
             self.check_interpreter(state)
             require(evidence["target"] == target and evidence["venv"] == snapshot(venv)
@@ -579,7 +739,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         except (DeployError, OSError, ValueError, KeyError, TypeError):
             return False
 
-    def backup(self, release, current, baseline, target):
+    def backup(self, release, current, baseline, target, prior_executable):
         safe_file(self.metadata)
         branch = self.branch()
         require(not branch or re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9_./+-]*", branch),
@@ -587,6 +747,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         previous = {
             "head": current, "branch": branch, "target": target,
             "venv": snapshot(self.venv), "packages": self.inventory(self.venv).decode(),
+            "executable": prior_executable,
             "metadata_mode": None, "add_dropin": not present(self.dropin),
             "managed_dropin": DROPIN,
             "policy": self.policy(baseline), "environment_files": baseline["EnvironmentFiles"],
@@ -630,6 +791,16 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         else:
             require(present(self.venv) and snapshot(self.venv) == previous["venv"],
                     "Original virtualenv entry is missing")
+        # Historical journals have no executable record. The saved venv entry
+        # and configured alias still identify the executable for the restored PID.
+        original_venv = saved if present(saved) else self.venv
+        if original_venv.is_symlink():
+            original_venv = self.app / os.readlink(original_venv)
+        original_python = original_venv / "bin/python"
+        require(os.access(original_python, os.X_OK)
+                and ("executable" not in previous
+                     or executable_identity(original_python) == previous["executable"]),
+                "Prior runtime executable is missing or changed")
         require(self.policy(self.show(allow_reload=previous["add_dropin"])) == previous["policy"],
                 "Recovery policy differs from the recorded policy")
 
@@ -669,7 +840,8 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 "Restored source or virtualenv differs")
         self.check_interpreter(restored)
         self.root("systemctl", "start", UNIT)
-        self.observe(previous["policy"], self.show(), previous["environment_files"])
+        self.observe(previous["policy"], self.show(), previous["environment_files"],
+                     self.venv / "bin/python")
         self.clear_pending()
         log("Prior source, environment, metadata and service restored"
             + (" with received watchdog heartbeat" if seconds(restored["WatchdogUSec"])
@@ -679,7 +851,9 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         self.pending.unlink()
         sync_dir(self.state)
 
-    def deploy(self, branch, target):
+    def deploy(self, branch, target, app_runtime, approved):
+        executable, identity = app_runtime
+        require(not executable.is_relative_to(self.app), "Provision the runtime outside the live checkout")
         ref = f"refs/heads/{branch}"
         self.git("check-ref-format", ref)
         self.clean()
@@ -697,6 +871,11 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         safe_file(self.metadata)
         baseline = self.show()
         self.check_interpreter(baseline)
+        require(Path(baseline["Launch"][0]).name != "python3.11",
+                "The configured python3.11 launch alias cannot launch the 3.14 candidate")
+        if int(baseline["MainPID"]):
+            self.check_running_executable(baseline, self.venv / "bin/python")
+        prior_executable = executable_identity(self.venv / "bin/python")
         expected_files = baseline["EnvironmentFiles"].copy()
         if self.dropin.exists():
             self.effective_metadata(baseline, expected_files)
@@ -713,9 +892,9 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
             private_directory(path, create=True)
         require(self.state.stat().st_dev == self.app.stat().st_dev,
                 "Release state must be on the checkout filesystem")
-        resolved = self.state / "resolved" / f"{target}.txt"
+        resolved = self.state / "resolved" / f"{target}.cp{APP_VERSION}-{APP_BUILD}.{approved}.lock"
         safe_file(resolved)
-        if self.can_skip(target, after, runtime, resolved):
+        if self.can_skip(target, after, runtime, resolved, app_runtime, approved):
             self.target_tip(ref, target)
             log(f"Verified {target} already active. No restart."
                 + (" Received watchdog heartbeat verified." if seconds(baseline["WatchdogUSec"])
@@ -724,7 +903,7 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
 
         release = Path(tempfile.mkdtemp(dir=self.state / "releases", prefix=f"{target}."))
         log(f"Staging {target}")
-        installed = self.stage(release, target, after, resolved)
+        installed, digest = self.stage(release, target, after, app_runtime, resolved, approved)
         write(release / "dropin", self.drop_content)
         write(release / "runtime-env", runtime)
         self.clean()
@@ -738,12 +917,17 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
                 and current_state["DropInPaths"] == baseline["DropInPaths"],
                 "Service policy changed during staging")
         self.check_interpreter(current_state)
+        if int(current_state["MainPID"]):
+            self.check_running_executable(current_state, self.venv / "bin/python")
+        require(executable_identity(self.venv / "bin/python") == prior_executable,
+                "Prior runtime changed during staging")
         self.check_interpreter(current_state, release / "venv")
         self.check_metadata_removals()
-        previous = self.backup(release, current, baseline, target)
+        previous = self.backup(release, current, baseline, target, prior_executable)
         create_dir = not self.dropdir.exists()
         self.preflight(release, previous["add_dropin"], create_dir=create_dir)
         self.target_tip(ref, target)
+        require(approved_runtime() == app_runtime, "Approved runtime changed during staging")
         write(self.pending, f"{release.name}\n".encode())
         try:
             log(f"Switching to release {release.name}")
@@ -770,28 +954,29 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
             self.root("systemctl", "start", UNIT)
             first = self.show()
             require(first["InvocationID"] != baseline["InvocationID"], "New invocation was not observed")
-            instance = self.observe(previous["policy"], first, expected_files)
+            instance = self.observe(previous["policy"], first, expected_files, executable)
             self.identity(target, after, release, runtime, installed)
             state = self.show()
-            self.active(state)
+            self.check_running_executable(state, executable)
             self.effective_metadata(state, expected_files)
             self.check_interpreter(state)
             require([state[key] for key in INSTANCE] == instance
                     and self.policy(state) == previous["policy"], "Verified service changed")
+            require(approved_runtime() == app_runtime, "Approved runtime changed after startup")
             if not resolved.exists():
-                write(resolved, installed)
+                write(resolved, (release / "requirements.lock").read_bytes())
             write(release / "verified.json", json.dumps({
-                "target": target, "policy": previous["policy"], "instance": instance,
+                "target": target, "dependencies_sha256": digest, "policy": previous["policy"], "instance": instance,
                 "venv": snapshot(release / "venv"), "environment_files": expected_files,
                 "initial_heartbeat": int(first["WatchdogTimestampMonotonic"]),
             }).encode())
             self.clear_pending()
-        except (DeployError, OSError, ValueError) as error:
+        except (DeployError, OSError, ValueError, KeyError, TypeError) as error:
             report(error)
             log("Attempting one rollback")
             self.restore(release, previous)
             return 1
-        log(f"Verified {target}"
+        log(f"Verified {target} with CPython {identity['version']}, dependency SHA256 {digest}"
             + (" with received watchdog heartbeat" if seconds(state["WatchdogUSec"])
                else " with watchdog disabled (startup verification)"))
         return 0
@@ -825,6 +1010,33 @@ assert bot.AI_GATEWAY_STREAM_PATH == "/generate_stream"
         return 0
 
 
+def stage_only(path, branch, target, app_runtime):
+    checkout = Deployment(path, 0)
+    ref = f"refs/heads/{branch}"
+    with checkout_lock(path):
+        checkout.clean()
+        checkout.git("check-ref-format", ref)
+        require(checkout.head() == target, "Staging checkout must be at the reviewed SHA")
+        checkout.target_tip(ref, target)
+        tree = checkout.tree(target)
+        checkout.verify_source(path, tree)
+        private_directory(path.parent)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix="telegram-stage-") as work:
+            checkout.state = Path(work)
+            installed, digest = checkout.stage(checkout.state, target, tree, app_runtime)
+            checkout.target_tip(ref, target)
+            require(approved_runtime() == app_runtime, "Approved runtime changed during staging")
+            log(f"Stage verified for {target}")
+            log(f"Runtime: {json.dumps(app_runtime[1], sort_keys=True)}")
+            log(f"APP_DEPENDENCIES_SHA256={digest}")
+            for package in installed.decode().splitlines():
+                log(package)
+            disk = sum(item.lstat().st_blocks * 512 for item in checkout.state.rglob("*"))
+            rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            log(f"Stage allocated bytes (including cache): {disk}; peak child RSS (KiB): {rss}")
+    return 0
+
+
 def report(error):
     message = str(error) if isinstance(error, DeployError) else "Deployment filesystem or state error"
     log(f"{message} (raw journal output omitted)")
@@ -846,33 +1058,48 @@ def checkout_lock(path):
 def main(args):
     deployment = None
     try:
-        require(args in ([], ["--recover"]) or (len(args) == 2 and args[0] == "--rollback"),
-                "Usage: deploy.sh [--recover | --rollback RELEASE_ID]")
-        require(os.environ.get("SERVICE_NAME", "telegram-bot") in {"telegram-bot", UNIT},
+        require(sys.version_info[:2] == (3, 11), "The transaction helper requires host Python 3.11")
+        require(args in ([], ["--stage-only"], ["--recover"])
+                or (len(args) == 2 and args[0] == "--rollback"),
+                "Usage: deploy.sh [--stage-only | --recover | --rollback RELEASE_ID]")
+        stage = args == ["--stage-only"]
+        recovery = bool(args) and not stage
+        require(stage or os.environ.get("SERVICE_NAME", "telegram-bot") in {"telegram-bot", UNIT},
                 "Only the reviewed telegram-bot.service can be deployed")
-        path = Path(os.environ.get("APP_DIR", "")).expanduser()
+        path = Path(os.environ.get("STAGE_REPO" if stage else "APP_DIR", "")).expanduser()
         require(re.fullmatch(SAFE_PATH, str(path)) and path.resolve() == path
                 and path.is_dir() and not (path / ".git").is_symlink()
                 and (path / ".git").is_dir()
                 and path.stat().st_uid == os.getuid(), "Unsafe or inaccessible checkout path")
-        startup = os.environ.get("STARTUP_WAIT_SECONDS") or "3"
+        require(not stage or (not os.environ.get("APP_DIR")
+                              and not any(present(path / name) for name in
+                                          (".venv", ".deploy", RUNTIME_ENV, ".env", "data"))),
+                "Stage-only requires a separate checkout without live paths or APP_DIR")
+        startup = "0" if stage else (os.environ.get("STARTUP_WAIT_SECONDS") or "3")
         require(re.fullmatch(r"[0-9]{1,2}", startup) and int(startup) <= 15,
                 "Startup wait must be between 0 and 15 seconds")
-        for command in ("git", "tar", "uv", "sudo", "systemctl", "busctl", "python3.11"):
+        for command in ("git", "tar", "uv", "python3.11") + (() if stage else ("sudo", "systemctl", "busctl")):
             require(shutil.which(command), f"Required command unavailable: {command}")
-        deployment = Deployment(path, float(startup))
-        with checkout_lock(path):
-            require(deployment.git("rev-parse", "--show-toplevel").decode().strip() == str(path),
-                    "APP_DIR must be the Git checkout root")
-            if present(deployment.state):
-                private_directory(deployment.state)
-            if args:
-                return deployment.recover(args[1] if len(args) == 2 else None)
+        checkout = Deployment(path, float(startup))
+        require(checkout.git("rev-parse", "--show-toplevel").decode().strip() == str(path),
+                "The supplied path must be the Git checkout root")
+        if not recovery:
             branch = os.environ.get("BRANCH") or "main"
             target = os.environ.get("COMMIT_SHA", "")
             require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./+-]*", branch)
                     and re.fullmatch(SHA, target), "A branch and reviewed full commit SHA are required")
-            return deployment.deploy(branch, target)
+            if stage:
+                return stage_only(path, branch, target, approved_runtime())
+        deployment = checkout
+        with checkout_lock(path):
+            if present(deployment.state):
+                private_directory(deployment.state)
+            if recovery:
+                return deployment.recover(args[1] if len(args) == 2 else None)
+            require(not present(deployment.pending), "Pending recovery exists")
+            approved = os.environ.get("APP_DEPENDENCIES_SHA256", "")
+            require(re.fullmatch(SHA256, approved), "An approved production dependency SHA256 is required")
+            return deployment.deploy(branch, target, approved_runtime(), approved)
     except Interrupted:
         log("Deployment interrupted")
         if deployment and present(deployment.pending):

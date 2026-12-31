@@ -117,7 +117,9 @@ slot until it finishes. Restarting the bot needs no callback state migration.
 
 ## Raspberry Pi deployment
 
-See the [deployment runbook](docs/deployment.md) for manual dispatch, verification and recovery.
+The application targets standard-GIL CPython 3.14.11. The deployment and recovery
+helper uses Debian's Python 3.11. The [deployment runbook](docs/deployment.md)
+covers private interpreter provisioning, isolated staging, manual dispatch and recovery.
 
 ## Opt-in polling watchdog (systemd)
 
@@ -125,7 +127,7 @@ Related: [home_service issue #22, Step 3](https://github.com/k11tos/home_service
 Prerequisites merged: home_service [#37](https://github.com/k11tos/home_service/pull/37)
 and [#38](https://github.com/k11tos/home_service/pull/38).
 
-The watchdog implementation requires Python 3.11+ (matching PR CI).
+PR CI checks the watchdog on Python 3.11 and CPython 3.14.11.
 Ordinary CLI runs and deployments leave the watchdog disabled. This change installs
 no systemd configuration and sends no readiness notification. A valid inherited
 `NOTIFY_SOCKET` plus positive `WATCHDOG_USEC`, and matching `WATCHDOG_PID` if set,

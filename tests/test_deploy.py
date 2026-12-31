@@ -1,10 +1,12 @@
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import site
 import subprocess
+import sys
 
 import pytest
 
@@ -13,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = "httpx==0.28.1\npython-dotenv==1.2.4\npython-telegram-bot==22.8\n"
 INVENTORY = PINS + "httpcore==1.0.9\n"
 SECRET = "synthetic-secret-must-not-appear"
+RUNTIME = {"version": "fixture"}
+LOCK = b"synthetic wheel lock\n"
+APPROVED = hashlib.sha256(b'{"version":"fixture"}\n' + LOCK).hexdigest()
 
 FAKE = r'''
 import json
@@ -43,6 +48,10 @@ def event(message):
 def fail():
     print("synthetic-secret-must-not-appear", file=sys.stderr)
     sys.exit(1)
+
+if program != "uv" and config.get("stage_only"):
+    event("unexpected live access")
+    fail()
 
 if program == "sudo":
     assert args[:2] == ["-n", "-k"]
@@ -92,14 +101,28 @@ if program == "uv":
     if "venv" in args:
         env = Path(args[-1])
         (env / "bin").mkdir(parents=True)
-        (env / "bin/python").symlink_to(os.environ["FIXTURE_PYTHON"])
-        (env / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
-        packages = env / "lib/python3.11/site-packages"
+        python = Path(os.environ["FIXTURE_PYTHON"])
+        assert Path(args[args.index("--python") + 1]) == python
+        (env / "bin/python").symlink_to(python)
+        (env / "bin/python3").symlink_to("python")
+        version = os.environ["FIXTURE_MINOR"]
+        (env / "bin" / ("python" + version)).symlink_to("python")
+        (env / "pyvenv.cfg").write_text(
+            f"home = {python.parent}\ninclude-system-site-packages = false\n"
+        )
+        packages = env / f"lib/python{version}/site-packages"
         packages.mkdir(parents=True)
         (packages / "fixture.pth").write_text(os.environ["FIXTURE_SITE"] + "\n")
         sys.exit()
     env = Path(args[args.index("--python") + 1]).parent.parent
-    if "freeze" in args:
+    if "compile" in args:
+        assert {"--only-binary", "--generate-hashes"} <= set(args)
+        req = Path(args[-1])
+        assert req.name == "requirements.txt" and req.parent.name == "source"
+        assert not (req.parent / ".env").exists()
+        assert not (req.parent / "data").exists()
+        print(os.environ["FIXTURE_LOCK"], end="")
+    elif "freeze" in args:
         print((env / "inventory").read_text(), end="")
     elif "check" in args:
         if "broken" in (env / "inventory").read_text():
@@ -110,20 +133,14 @@ if program == "uv":
             fail()
     else:
         event("install")
-        assert "--only-binary" in args
-        req = Path(args[args.index("-r") + 1])
-        assert req.name == "requirements.txt" and req.parent.name == "source"
-        assert not (req.parent / ".env").exists()
-        assert not (req.parent / "data").exists()
+        assert {"--only-binary", "--require-hashes"} <= set(args)
+        assert Path(args[args.index("-r") + 1]).read_text() == os.environ["FIXTURE_LOCK"]
         if config.get("move_branch"):
             subprocess.run(["git", "update-ref", "refs/heads/main", "HEAD^"],
                            cwd=test / "origin", check=True)
         if config.get("wheel_failure"):
             fail()
         package_set = os.environ["FIXTURE_INVENTORY"]
-        if "-c" in args:
-            event("replay")
-            package_set = Path(args[args.index("-c") + 1]).read_text()
         if config.get("bad_pin"):
             package_set = package_set.replace("==1.2.4", "==1.2.2")
         (env / "inventory").write_text(package_set)
@@ -201,7 +218,11 @@ if action == "stop":
     state["pid"] = 0
 elif action == "start":
     state["starts"] += 1
-    state.update(pid=100 + state["starts"], shows=0, begin=time.monotonic_ns() // 1000)
+    candidate = (app / ".venv/bin/python").samefile(os.environ["FIXTURE_PYTHON"])
+    if candidate and state["starts"] == 1 and config.get("wrong_pid_on_start"):
+        candidate = False
+    pid = config["candidate_pid"] if candidate else config["prior_pid"]
+    state.update(pid=pid, shows=0, begin=time.monotonic_ns() // 1000)
     # Simulate the service manager's access to the private alert environment.
     # The deploy account and these fixture commands never open that file.
     identity = {}
@@ -224,8 +245,15 @@ if action == "start":
 
 
 class Lab:
-    def __init__(self, path):
+    def __init__(self, path, host, candidate, processes):
         self.root = path
+        self.host = host
+        self.candidate = candidate
+        self.processes = processes
+        self.minor = subprocess.check_output(
+            [candidate, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+            text=True,
+        ).strip()
         self.app = path / "app"
         repo = path / "origin"
         repo.mkdir()
@@ -245,13 +273,14 @@ class Lab:
         self.prior = self.git(repo, "rev-parse", "HEAD")
         self.git(path, "clone", str(repo), str(self.app))
         (repo / "feature.py").write_text("# candidate\n")
-        self.git(repo, "add", "feature.py")
+        (repo / ".python-version").write_text("3.14.11\n")
+        self.git(repo, "add", "feature.py", ".python-version")
         self.git(repo, "commit", "-m", "candidate")
         self.target = self.git(repo, "rev-parse", "HEAD")
 
         self.old_runtime = self.app / ".venv"
         (self.old_runtime / "bin").mkdir(parents=True)
-        (self.old_runtime / "bin/python").symlink_to(os.sys.executable)
+        (self.old_runtime / "bin/python").symlink_to(host)
         (self.old_runtime / "inventory").write_text(INVENTORY.replace("==1.2.4", "==1.2.2"))
         self.metadata = self.app / ".deploy-runtime.env"
         self.metadata.write_text(f"APP_VERSION=legacy\nCOMMIT_SHA={self.prior}\n")
@@ -275,7 +304,7 @@ class Lab:
         for name in ("20-hardening.conf", "60-polling-watchdog.conf"):
             (self.drop.parent / name).write_text(name)
         self.config = path / "config"
-        (path / "service").write_text(json.dumps({"pid": 100, "starts": 0, "shows": 0, "tick": 0, "begin": 1}))
+        (path / "service").write_text(json.dumps({"pid": processes["prior"].pid, "starts": 0, "shows": 0, "tick": 0, "begin": 1}))
         (path / "events").touch()
         fake_bin = path / "bin"
         fake_bin.mkdir()
@@ -284,9 +313,21 @@ class Lab:
         mock.chmod(0o700)
         for command in ("uv", "sudo", "systemctl", "busctl"):
             (fake_bin / command).symlink_to(mock)
-        (fake_bin / "python3.11").symlink_to(os.sys.executable)
+        (fake_bin / "python3.11").symlink_to(host)
         shutil.copyfile(ROOT / "scripts/deploy.sh", path / "deploy.sh")
         helper = (ROOT / "scripts/deploy_transaction.py").read_text()
+        # Exercise venv and MainPID checks against real executables. The fixture
+        # substitutes provisioning of the production ARM64 build.
+        helper = helper.replace("def approved_runtime():", "def production_runtime():", 1)
+        fixture_runtime = f"""
+def approved_runtime():
+    executable = Path({str(candidate)!r})
+    require(executable.is_file() and not (Path({str(path)!r}) / "runtime-unavailable").exists(),
+            "Fixture runtime unavailable")
+    return executable, {RUNTIME!r}
+
+"""
+        helper = helper.replace("def resolution_digest(", fixture_runtime + "def resolution_digest(", 1)
         (path / "deploy_transaction.py").write_text(helper.replace(
             'SYSTEMD = Path("/etc/systemd/system")', f"SYSTEMD = Path({str(path / 'systemd')!r})",
         ))
@@ -306,13 +347,20 @@ class Lab:
     def pending(self):
         return self.app / ".deploy/pending"
 
-    def run(self, *args, sha=None, **config):
-        self.config.write_text(json.dumps(config))
+    def run(self, *args, sha=None, digest=APPROVED, stage_repo=None, **config):
+        self.config.write_text(json.dumps({
+            **config, "prior_pid": self.processes["prior"].pid,
+            "candidate_pid": self.processes["candidate"].pid,
+        }))
+        checkout = {"STAGE_REPO": str(stage_repo)} if stage_repo else {"APP_DIR": str(self.app)}
+        if digest is not None:
+            checkout["APP_DEPENDENCIES_SHA256"] = digest
         result = subprocess.run(
             ["bash", str(self.root / "deploy.sh"), *args], capture_output=True, text=True, timeout=30,
             env={"PATH": f"{self.root / 'bin'}:{os.defpath}", "HOME": str(self.root),
-                 "DEPLOY_TEST": str(self.root), "FIXTURE_PYTHON": os.sys.executable,
-                 "FIXTURE_INVENTORY": INVENTORY, "APP_DIR": str(self.app),
+                 "DEPLOY_TEST": str(self.root), "FIXTURE_PYTHON": str(self.candidate),
+                 "FIXTURE_MINOR": self.minor, "FIXTURE_LOCK": LOCK.decode(), **checkout,
+                 "FIXTURE_INVENTORY": INVENTORY,
                  "FIXTURE_SITE": "\n".join(site.getsitepackages()),
                  "COMMIT_SHA": sha or self.target, "STARTUP_WAIT_SECONDS": "0", "BOT_TOKEN": SECRET},
         )
@@ -330,9 +378,39 @@ class Lab:
         assert self.legacy_drop.read_text() == f"[Service]\nEnvironmentFile={self.metadata}\n"
 
 
+@pytest.fixture(scope="session")
+def deployment_interpreters(tmp_path_factory):
+    host = Path(os.environ.get("TEST_HOST_PYTHON") or shutil.which("python3.11") or sys.executable).resolve()
+    subprocess.run([host, "-c", "import sys; assert sys.version_info[:2] == (3, 11)"], check=True)
+    configured = os.environ.get("TEST_APP_PYTHON")
+    if configured:
+        return host, Path(configured).resolve(strict=True)
+    # The offline fixture needs a different inode even on a 3.11-only host.
+    root = tmp_path_factory.mktemp("fixture-interpreter")
+    (root / "lib").symlink_to(host.parent.parent / "lib", target_is_directory=True)
+    (root / "bin").mkdir()
+    candidate = root / "bin" / host.name
+    shutil.copy2(host, candidate)
+    return host, candidate
+
+
 @pytest.fixture
-def lab(tmp_path):
-    return Lab(tmp_path)
+def lab(tmp_path, deployment_interpreters):
+    host, candidate = deployment_interpreters
+    processes = {}
+    try:
+        for role, executable in (("prior", host), ("candidate", candidate), ("extra", candidate)):
+            process = subprocess.Popen(
+                [executable, "-I", "-B", "-c", "import time; print('ready', flush=True); time.sleep(300)"],
+                stdout=subprocess.PIPE,
+            )
+            processes[role] = process
+            assert process.stdout.readline() == b"ready\n"
+        yield Lab(tmp_path, host, candidate, processes)
+    finally:
+        for process in processes.values():
+            process.terminate()
+            process.communicate(timeout=5)
 
 
 @pytest.mark.parametrize("policy", ["modern", "modern-named", "legacy-named"])
@@ -369,11 +447,11 @@ def test_same_revision_drift_replays_verified_versions(lab, drift):
     else:
         state_path = lab.root / "service"
         state = json.loads(state_path.read_text())
-        state["pid"] += 10
+        state["pid"] = lab.processes["extra"].pid
         state_path.write_text(json.dumps(state))
     result = lab.run()
     assert result.returncode == 0, result.stdout
-    assert lab.events == ["install", "stop", "start", "install", "replay", "stop", "start"]
+    assert lab.events == ["install", "stop", "start", "install", "stop", "start"]
     assert lab.old_runtime.resolve() != original
     assert original.is_dir()
 
@@ -477,7 +555,13 @@ def test_pending_transaction_fences_deploy_and_can_recover(lab, failure):
     events = lab.events
     assert lab.run().returncode == 2
     assert lab.events == events
-    recovered = lab.run("--recover")
+    (lab.root / "runtime-unavailable").touch()
+    previous_path = release / "previous.json"
+    if failure == "interruption":
+        previous = json.loads(previous_path.read_text())
+        del previous["executable"]
+        previous_path.write_text(json.dumps(previous))
+    recovered = lab.run("--recover", digest=None)
     assert recovered.returncode == 0, recovered.stdout
     assert not lab.pending.exists()
     assert lab.old_runtime.stat().st_ino == original_inode
@@ -489,7 +573,8 @@ def test_operator_can_roll_back_current_verified_release(lab):
     assert lab.run().returncode == 0
     release = lab.old_runtime.resolve().parent
     assert lab.run("--rollback", "0" * 40 + ".aaaaaaaa").returncode == 1
-    result = lab.run("--rollback", release.name)
+    (lab.root / "runtime-unavailable").touch()
+    result = lab.run("--rollback", release.name, digest=None)
     assert result.returncode == 0, result.stdout
     assert not lab.pending.exists()
     assert not lab.old_runtime.is_symlink()
@@ -574,3 +659,75 @@ def test_rejects_configured_interpreter_that_points_outside_the_intended_runtime
     assert result.returncode == 1, result.stdout
     assert "Configured interpreter does not match" in result.stdout
     assert lab.events == []
+
+
+def test_stage_only_uses_separate_checkout_and_leaves_live_state_untouched(lab):
+    stage_repo = lab.root / "stage"
+    lab.git(lab.root, "clone", str(lab.root / "origin"), str(stage_repo))
+    result = lab.run("--stage-only", stage_repo=stage_repo, digest=None, stage_only=True)
+    assert result.returncode == 0, result.stdout
+    assert f"APP_DEPENDENCIES_SHA256={APPROVED}" in result.stdout
+    assert not (stage_repo / ".deploy").exists()
+    assert not (stage_repo / ".venv").exists()
+    assert not lab.app.joinpath(".deploy").exists()
+    assert lab.events == ["install"]
+    lab.assert_data()
+
+
+def test_stage_only_rejects_live_checkout(lab):
+    result = lab.run("--stage-only", stage_repo=lab.app, stage_only=True)
+    assert result.returncode == 1
+    assert "separate checkout" in result.stdout
+    assert lab.events == []
+
+
+@pytest.mark.parametrize("digest", [None, "invalid", "0" * 64])
+def test_missing_or_wrong_digest_fails_before_install_or_stop(lab, digest):
+    result = lab.run(digest=digest)
+    assert result.returncode == 1
+    assert "dependency" in result.stdout
+    assert lab.events == []
+    assert not lab.pending.exists()
+
+
+def test_explicit_legacy_alias_is_rejected_before_stop(lab):
+    (lab.old_runtime / "bin/python3.11").symlink_to("python")
+    result = lab.run(exec_start="different-interpreter")
+    assert result.returncode == 1
+    assert "python3.11 launch alias" in result.stdout
+    assert lab.events == []
+
+
+def test_old_same_sha_evidence_does_not_skip_migration(lab):
+    assert lab.run().returncode == 0
+    release = lab.old_runtime.resolve().parent
+    evidence = release / "verified.json"
+    record = json.loads(evidence.read_text())
+    del record["dependencies_sha256"]
+    evidence.write_text(json.dumps(record))
+    old_manifest = lab.app / ".deploy/resolved" / f"{lab.target}.txt"
+    old_manifest.write_text("legacy manifest")
+    assert lab.run().returncode == 0
+    assert old_manifest.read_text() == "legacy manifest"
+    assert lab.events == ["install", "stop", "start"] * 2
+
+
+def test_same_sha_with_wrong_running_executable_fails_closed(lab):
+    assert lab.run().returncode == 0
+    service = lab.root / "service"
+    state = json.loads(service.read_text())
+    state["pid"] = lab.processes["prior"].pid
+    service.write_text(json.dumps(state))
+    result = lab.run()
+    assert result.returncode == 1
+    assert "Running MainPID executable differs" in result.stdout
+    assert lab.events == ["install", "stop", "start"]
+
+
+def test_wrong_mainpid_after_start_recovers_prior_executable(lab):
+    result = lab.run(wrong_pid_on_start=True)
+    assert result.returncode == 1, result.stdout
+    assert "Running MainPID executable differs" in result.stdout
+    assert "Prior source" in result.stdout
+    assert lab.events == ["install", "stop", "start", "stop", "start"]
+    assert not lab.pending.exists()
